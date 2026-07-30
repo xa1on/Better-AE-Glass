@@ -1,0 +1,14 @@
+* text=auto
+
+*.cpp text eol=lf
+*.h text eol=lf
+*.cu text eol=lf
+*.mm text eol=lf
+*.r text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ps1 text eol=crlf
+*.jsx text eol=lf
+*.aex binary
+*.plugin binary
