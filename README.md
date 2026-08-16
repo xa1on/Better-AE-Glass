@@ -1,25 +1,8 @@
 # Better AE Glass
 
-Native After Effects SmartFX effect for an Apple-style liquid-glass material:
-nonlinear refraction, centered magnification, clean frost, chromatic dispersion,
-and directional edge light.
+Native After Effects SmartFX effect for an Apple-style liquid-glass material.
 
-> Development status: CPU and CUDA renderers are available. This is a
-> development plug-in, not a signed production release.
-
-## Current capabilities
-
-- Native Effect Controls parameters; no custom panel or registration UI.
-- CPU rendering for 8-, 16-, and 32-bit-per-channel projects.
-- Multi-Frame Rendering-aware CPU SmartFX implementation. Render-time geometry
-  uses thread-safe PF Path suites; AEGP project/stream inspection is excluded
-  from the active render path.
-- Exact rendered alpha drives the optical silhouette in the one-click carrier
-  workflow, so raster, vector, text, masks, and self-contained upstream effects
-  can shape the glass.
-- CUDA rendering is available for 32-bit float GPU frames on Windows, with
-  automatic CPU fallback for unsupported formats/frameworks.
-- Stable match name: `com.betterae.glass`.
+![example rendering](assets/example.png)
 
 ## Using the effect
 
@@ -27,8 +10,6 @@ and directional edge light.
 2. In the Effect Controls panel, select your target layer in the **Glass Shape Layer** dropdown (or leave it set to current layer / None to use the layer's own masks/bounds).
 3. Ensure the source menu next to the layer dropdown is set to **Effects & Masks** if your shape layer uses effects or vector masks.
 4. Adjust **Refraction**, **Depth**, **Light**, **Frost**, and **Dispersion** to achieve the desired liquid glass look.
-
-The source layer's RGB/fill is ignored. Only its alpha defines the pane, so a white, colored, or textured shape produces the same transparent glass.
 
 ## Controls
 
@@ -52,22 +33,6 @@ The source layer's RGB/fill is ignored. Only its alpha defines the pane, so a wh
   - **Magnify**: magnifies around the exact center of the pane bounds.
   - **Effect Scale**: scales the optical thickness and distortion.
   - **Rim Scale**: scales the Fresnel/glare rim width.
-
-The displayed slider ranges cover the useful everyday range, but every numeric
-slider accepts typed values up to `1,000,000`; values are no longer rejected at
-the visible slider endpoint. Image-sized operations such as Frost stop
-allocating beyond the frame dimension because additional samples cannot
-resolve more source detail.
-
-The optical model follows the active shader pipeline in
-[liquid-glass-studio](https://github.com/iyinchao/liquid-glass-studio):
-the carrier's rendered alpha and render-safe fallback mask paths feed SDFs,
-SDF gradients provide surface normals, Snell-style nonlinear refraction drives
-per-channel dispersion, Fresnel and angular glare use the reference fifth-power
-falloff, SDF normal magnitude and LCH color space, and the shape boundary
-receives the reference anti-aliasing blend. Frost uses a separately masked
-Gaussian backdrop. Magnify, Effect Scale and Rim Scale are AE-specific
-convenience controls rather than uniforms copied from the reference application.
 
 ## Windows build
 
@@ -129,15 +94,6 @@ zsh mac/build-metal.sh
 
 This generates a universal arm64/x86_64 CPU `.plugin` bundle under `dist`.
 
-## GPU status
-
-The Windows CUDA build advertises After Effects GPU rendering for float GPU
-worlds. It implements the reference refraction, RGB dispersion, Fresnel, LCH
-glare, Gaussian frost, anti-aliasing, and alpha-derived geometry. Real kernels
-are exercised by the CUDA test on the development RTX 3090. Frost values above
-the reference 200-pixel GPU kernel range use the CPU path.
-Metal currently falls back to the CPU renderer.
-
 ## Source layout
 
 ```text
@@ -147,20 +103,6 @@ src/BetterAEGlassPiPL.r            After Effects PiPL metadata
 src/gpu/                           CUDA renderer and GPU host bridge
 tests/                             portable tests and static checks
 ```
-
-## Performance notes
-
-Frost uses the reference implementation's normalized, separable Gaussian
-kernel with `sigma = radius / 3`. It blurs RGB without whitening, fading,
-blooming, or changing alpha. The matte and backdrop checkouts cover the
-complete frame because distance fields and
-centroid-based magnification are not tile-local. Large frames,
-Frost, Refraction, and Effect Scale therefore cost more memory
-and render time.
-
-Raster-alpha normals use a 3×3 Sobel SDF gradient with a 1.5-pixel footprint.
-This suppresses stair-step normal changes before refraction and dispersion
-amplify them, without blurring or expanding the alpha boundary itself.
 
 ## Licensing
 
