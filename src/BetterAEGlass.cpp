@@ -1,6 +1,10 @@
 #include "BetterAEGlass.h"
 #include "BetterAEGlassCore.h"
 
+#if defined(BETTER_GLASS_ENABLE_CUDA)
+#include "gpu/BetterAEGlassGpu.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -8,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <new>
 #include <string>
 #include <vector>
@@ -18,6 +23,7 @@ using better_glass::clamp01;
 namespace {
 
 constexpr A_long kBackdropCheckoutId = 1;
+constexpr A_long kMatteCheckoutId = 2;
 constexpr float kPi = 3.14159265358979323846f;
 AEGP_PluginID g_plugin_id = 0;
 
@@ -76,10 +82,11 @@ struct PixelCodec<PF_PixelFloat> {
 
     static PF_PixelFloat encode(const Color& color) {
         PF_PixelFloat pixel{};
-        // Float projects may intentionally carry values above 1.0.
-        pixel.red = std::max(0.0f, color.r);
-        pixel.green = std::max(0.0f, color.g);
-        pixel.blue = std::max(0.0f, color.b);
+        // Float projects may intentionally carry scene-linear values outside
+        // [0, 1]. Preserve them exactly; only alpha is a coverage value.
+        pixel.red = color.r;
+        pixel.green = color.g;
+        pixel.blue = color.b;
         pixel.alpha = clamp01(color.a);
         return pixel;
     }
@@ -155,6 +162,143 @@ private:
     A_long origin_x_;
     A_long origin_y_;
 };
+
+class SignedDistanceFieldView {
+public:
+    float read(float global_x, float global_y) const {
+        if (pixels.empty() || width <= 0 || height <= 0) {
+            return 0.0f;
+        }
+        const float local_x = global_x - static_cast<float>(origin_x);
+        const float local_y = global_y - static_cast<float>(origin_y);
+        const int x0 = static_cast<int>(std::floor(local_x));
+        const int y0 = static_cast<int>(std::floor(local_y));
+        const float tx = local_x - static_cast<float>(x0);
+        const float ty = local_y - static_cast<float>(y0);
+        const auto sample = [this](int x, int y) {
+            const int clamped_x =
+                std::max(0, std::min(width - 1, x));
+            const int clamped_y =
+                std::max(0, std::min(height - 1, y));
+            return pixels[
+                static_cast<std::size_t>(clamped_y) *
+                    static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(clamped_x)];
+        };
+        const float top =
+            better_glass::mix(sample(x0, y0), sample(x0 + 1, y0), tx);
+        const float bottom =
+            better_glass::mix(
+                sample(x0, y0 + 1),
+                sample(x0 + 1, y0 + 1),
+                tx);
+        return better_glass::mix(top, bottom, ty);
+    }
+
+    std::vector<float> pixels;
+    A_long width{};
+    A_long height{};
+    A_long origin_x{};
+    A_long origin_y{};
+    PF_LRect bounds{};
+};
+
+enum class AlphaGeometryKind {
+    Empty,
+    UniformInside,
+    DistanceField
+};
+
+template <typename PixelT>
+AlphaGeometryKind buildAlphaDistanceField(
+    const WorldView<PixelT>& source,
+    PF_EffectWorld* source_world,
+    bool invert,
+    SignedDistanceFieldView* field) {
+    const A_long width = source_world->width;
+    const A_long height = source_world->height;
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(width) *
+        static_cast<std::size_t>(height);
+    std::vector<float> alpha(pixel_count);
+    std::vector<std::uint8_t> inside(pixel_count);
+    bool has_inside = false;
+    bool has_outside = false;
+    PF_LRect bounds{
+        source.globalX(width),
+        source.globalY(height),
+        source.globalX(0),
+        source.globalY(0)
+    };
+
+    for (A_long y = 0; y < height; ++y) {
+        for (A_long x = 0; x < width; ++x) {
+            const std::size_t index =
+                static_cast<std::size_t>(y) * width + x;
+            float value =
+                clamp01(source.read(source.globalX(x), source.globalY(y)).a);
+            if (invert) {
+                value = 1.0f - value;
+            }
+            alpha[index] = value;
+            // Any rendered coverage belongs to the pane. AE applies the
+            // actual matte opacity after the adjustment effect, so using a
+            // 0.5 topology threshold would incorrectly discard valid
+            // low-opacity shapes.
+            inside[index] = value > 0.001f ? 1u : 0u;
+            has_inside = has_inside || inside[index] != 0;
+            has_outside = has_outside || inside[index] == 0;
+            if (value > 0.001f) {
+                bounds.left = std::min(bounds.left, source.globalX(x));
+                bounds.top = std::min(bounds.top, source.globalY(y));
+                bounds.right =
+                    std::max(bounds.right, source.globalX(x) + 1);
+                bounds.bottom =
+                    std::max(bounds.bottom, source.globalY(y) + 1);
+            }
+        }
+    }
+    if (!has_inside) {
+        return AlphaGeometryKind::Empty;
+    }
+    if (!has_outside) {
+        field->pixels.resize(pixel_count);
+        for (A_long y = 0; y < height; ++y) {
+            for (A_long x = 0; x < width; ++x) {
+                field->pixels[
+                    static_cast<std::size_t>(y) * width + x] =
+                    -std::min(
+                        std::min(
+                            static_cast<float>(x) + 0.5f,
+                            static_cast<float>(width - x) - 0.5f),
+                        std::min(
+                            static_cast<float>(y) + 0.5f,
+                            static_cast<float>(height - y) - 0.5f));
+            }
+        }
+        field->width = width;
+        field->height = height;
+        field->origin_x = source.globalX(0);
+        field->origin_y = source.globalY(0);
+        field->bounds = bounds;
+        return AlphaGeometryKind::DistanceField;
+    }
+
+    better_glass::buildSignedDistance(
+        inside,
+        alpha,
+        width,
+        height,
+        &field->pixels);
+
+    field->width = width;
+    field->height = height;
+    field->origin_x = source.globalX(0);
+    field->origin_y = source.globalY(0);
+    field->bounds = bounds;
+    return AlphaGeometryKind::DistanceField;
+}
+
 
 template <typename PixelT>
 void buildCleanGaussianBlur(
@@ -333,6 +477,102 @@ PF_Err checkoutAngle(
     return err;
 }
 
+PF_Err checkoutBoolean(
+    PF_InData* in_data,
+    A_long index,
+    A_Boolean* destination) {
+    PF_ParamDef parameter;
+    AEFX_CLR_STRUCT(parameter);
+    PF_Err err = PF_CHECKOUT_PARAM(
+        in_data,
+        index,
+        in_data->current_time,
+        in_data->time_step,
+        in_data->time_scale,
+        &parameter);
+    if (!err) {
+        *destination = static_cast<A_Boolean>(parameter.u.bd.value != 0);
+        const PF_Err checkin_err =
+            PF_CHECKIN_PARAM(in_data, &parameter);
+        if (!err) {
+            err = checkin_err;
+        }
+    }
+    return err;
+}
+
+PF_Err checkoutPopup(
+    PF_InData* in_data,
+    A_long index,
+    A_long* destination) {
+    PF_ParamDef parameter;
+    AEFX_CLR_STRUCT(parameter);
+    PF_Err err = PF_CHECKOUT_PARAM(
+        in_data,
+        index,
+        in_data->current_time,
+        in_data->time_step,
+        in_data->time_scale,
+        &parameter);
+    if (!err) {
+        *destination = static_cast<A_long>(parameter.u.pd.value);
+        const PF_Err checkin_err =
+            PF_CHECKIN_PARAM(in_data, &parameter);
+        if (!err) {
+            err = checkin_err;
+        }
+    }
+    return err;
+}
+
+PF_Err checkoutColor(
+    PF_InData* in_data,
+    A_long index,
+    float* r, float* g, float* b) {
+    PF_ParamDef parameter;
+    AEFX_CLR_STRUCT(parameter);
+    PF_Err err = PF_CHECKOUT_PARAM(
+        in_data,
+        index,
+        in_data->current_time,
+        in_data->time_step,
+        in_data->time_scale,
+        &parameter);
+    if (!err) {
+        *r = static_cast<float>(parameter.u.cd.value.red) / 255.0f;
+        *g = static_cast<float>(parameter.u.cd.value.green) / 255.0f;
+        *b = static_cast<float>(parameter.u.cd.value.blue) / 255.0f;
+        const PF_Err checkin_err = PF_CHECKIN_PARAM(in_data, &parameter);
+        if (!err) {
+            err = checkin_err;
+        }
+    }
+    return err;
+}
+
+PF_Err checkoutSliderInt(
+    PF_InData* in_data,
+    A_long index,
+    A_long* destination) {
+    PF_ParamDef parameter;
+    AEFX_CLR_STRUCT(parameter);
+    PF_Err err = PF_CHECKOUT_PARAM(
+        in_data,
+        index,
+        in_data->current_time,
+        in_data->time_step,
+        in_data->time_scale,
+        &parameter);
+    if (!err) {
+        *destination = static_cast<A_long>(parameter.u.sd.value);
+        const PF_Err checkin_err = PF_CHECKIN_PARAM(in_data, &parameter);
+        if (!err) {
+            err = checkin_err;
+        }
+    }
+    return err;
+}
+
 void disposePreRenderData(void* data) {
     std::free(data);
 }
@@ -351,7 +591,8 @@ void renderGlass(
     const MaterialBackdropView& material_backdrop,
     const OutputView& output,
     PF_EffectWorld* output_world,
-    const GlassRenderParams& params) {
+    const GlassRenderParams& params,
+    const SignedDistanceFieldView* alpha_field) {
     const float effect_scale = std::max(0.05f, params.effect_scale);
     const float thickness =
         std::max(1.0f, params.depth * 50.0f * effect_scale);
@@ -365,14 +606,32 @@ void renderGlass(
         better_glass::liquidGlassRayScale(params.dispersion, -0.02f);
     const float blue_ray_scale =
         better_glass::liquidGlassRayScale(params.dispersion, 0.02f);
-    const float blob_smoothing =
-        params.splay *
-        0.30f * std::max(1.0f, static_cast<float>(params.canvas_height));
     const float rim_range =
         std::max(0.5f, 30.0f * params.rim_scale * effect_scale);
     const auto material_reader =
         [&material_backdrop](int sample_x, int sample_y) {
             return material_backdrop.read(sample_x, sample_y);
+        };
+    const auto sample_material =
+        [&material_reader, &params](float sample_x, float sample_y) {
+            const float minimum_x =
+                static_cast<float>(params.backdrop_rect.left);
+            const float minimum_y =
+                static_cast<float>(params.backdrop_rect.top);
+            const float maximum_x =
+                static_cast<float>(
+                    std::max(
+                        params.backdrop_rect.left,
+                        params.backdrop_rect.right - 1));
+            const float maximum_y =
+                static_cast<float>(
+                    std::max(
+                        params.backdrop_rect.top,
+                        params.backdrop_rect.bottom - 1));
+            return better_glass::bilinear(
+                material_reader,
+                std::max(minimum_x, std::min(maximum_x, sample_x)),
+                std::max(minimum_y, std::min(maximum_y, sample_y)));
         };
     const auto mix_color = [](const Color& from, const Color& to, float amount) {
         return better_glass::mix(from, to, clamp01(amount));
@@ -387,6 +646,9 @@ void renderGlass(
     const float shape_half_height =
         std::max(1.0f, 0.5f * static_cast<float>(params.shape_rect.bottom - params.shape_rect.top));
     const auto scene_sdf = [&](float sample_x, float sample_y) {
+        if (alpha_field) {
+            return alpha_field->read(sample_x, sample_y);
+        }
         if (params.shape_count <= 0) {
             return better_glass::roundedSuperellipseSdf(
                 sample_x,
@@ -430,10 +692,7 @@ void renderGlass(
                           shape.corner_radius);
             merged_distance =
                 has_distance
-                    ? better_glass::smoothMin(
-                          merged_distance,
-                          distance,
-                          blob_smoothing)
+                    ? std::min(merged_distance, distance)
                     : distance;
             has_distance = true;
         }
@@ -444,9 +703,9 @@ void renderGlass(
         const A_long y = output.globalY(local_y);
         for (A_long local_x = 0; local_x < output_world->width; ++local_x) {
             const A_long x = output.globalX(local_x);
-            // AE applies the adjustment layer's actual alpha after this effect.
-            // A read-only rounded-rectangle SDF supplies stable optical normals
-            // without retaining or mutating any project-layer handles.
+            // The exact-alpha carrier supplies a separate rendered matte.
+            // Direct applications fall back to mask descriptors or the layer
+            // extent without retaining or mutating project-layer handles.
             const float dx = static_cast<float>(x) - shape_center_x;
             const float dy = static_cast<float>(y) - shape_center_y;
             const float signed_distance =
@@ -455,23 +714,44 @@ void renderGlass(
                     static_cast<float>(y));
             const float inside_distance = std::max(0.0f, -signed_distance);
 
-            // liquid-glass-studio derives normals from the SDF gradient.
-            // Central differences also preserve continuous-corner normals for
-            // the fixed Apple-like superellipse profile used here.
+            // A 3x3 Sobel gradient suppresses one-pixel direction changes in
+            // raster alpha. Dispersion otherwise magnifies those changes into
+            // long colored spikes. The 1.5 px footprint smooths normals only;
+            // the signed-distance boundary and coverage remain exact.
+            constexpr float normal_step = 1.5f;
+            const float left_top = scene_sdf(
+                static_cast<float>(x) - normal_step,
+                static_cast<float>(y) - normal_step);
+            const float left = scene_sdf(
+                static_cast<float>(x) - normal_step,
+                static_cast<float>(y));
+            const float left_bottom = scene_sdf(
+                static_cast<float>(x) - normal_step,
+                static_cast<float>(y) + normal_step);
+            const float right_top = scene_sdf(
+                static_cast<float>(x) + normal_step,
+                static_cast<float>(y) - normal_step);
+            const float right = scene_sdf(
+                static_cast<float>(x) + normal_step,
+                static_cast<float>(y));
+            const float right_bottom = scene_sdf(
+                static_cast<float>(x) + normal_step,
+                static_cast<float>(y) + normal_step);
+            const float top = scene_sdf(
+                static_cast<float>(x),
+                static_cast<float>(y) - normal_step);
+            const float bottom = scene_sdf(
+                static_cast<float>(x),
+                static_cast<float>(y) + normal_step);
+            const float sobel_scale = 1.0f / (4.0f * normal_step);
             float nx =
-                scene_sdf(
-                    static_cast<float>(x) + 1.0f,
-                    static_cast<float>(y)) -
-                scene_sdf(
-                    static_cast<float>(x) - 1.0f,
-                    static_cast<float>(y));
+                (right_top + 2.0f * right + right_bottom -
+                 left_top - 2.0f * left - left_bottom) *
+                sobel_scale;
             float ny =
-                scene_sdf(
-                    static_cast<float>(x),
-                    static_cast<float>(y) + 1.0f) -
-                scene_sdf(
-                    static_cast<float>(x),
-                    static_cast<float>(y) - 1.0f);
+                (left_bottom + 2.0f * bottom + right_bottom -
+                 left_top - 2.0f * top - right_top) *
+                sobel_scale;
             const float normal_length = std::sqrt(nx * nx + ny * ny);
             const float normal_response =
                 better_glass::liquidGlassNormalResponse(
@@ -500,16 +780,13 @@ void renderGlass(
                 better_glass::centeredMagnifyCoordinate(
                     static_cast<float>(y), shape_center_y, params.magnify);
 
-            const Color red_sample = better_glass::bilinear(
-                material_reader,
+            const Color red_sample = sample_material(
                 base_x - nx * normal_response * bend_pixels * red_ray_scale,
                 base_y - ny * normal_response * bend_pixels * red_ray_scale);
-            const Color green_sample = better_glass::bilinear(
-                material_reader,
+            const Color green_sample = sample_material(
                 base_x - nx * normal_response * bend_pixels,
                 base_y - ny * normal_response * bend_pixels);
-            const Color blue_sample = better_glass::bilinear(
-                material_reader,
+            const Color blue_sample = sample_material(
                 base_x - nx * normal_response * bend_pixels * blue_ray_scale,
                 base_y - ny * normal_response * bend_pixels * blue_ray_scale);
 
@@ -519,11 +796,18 @@ void renderGlass(
                 blue_sample.b,
                 green_sample.a
             };
+            glass = better_glass::applyTintAndSaturation(
+                glass,
+                Color{params.tint_r, params.tint_g, params.tint_b, glass.a},
+                params.tint_intensity,
+                params.saturation);
             const Color refracted_glass = glass;
 
             const float rim_response =
                 better_glass::liquidGlassRimResponse(
-                    inside_distance, rim_range);
+                    inside_distance,
+                    params.fresnel_range > 0.001f ? params.fresnel_range : rim_range,
+                    params.fresnel_hardness);
             const Color neutral_reflection{
                 1.0f, 1.0f, 1.0f, glass.a
             };
@@ -553,13 +837,17 @@ void renderGlass(
                     (glare_angle > kPi * 1.5f &&
                      glare_angle < kPi * 3.5f) ||
                     glare_angle < -kPi * 0.5f;
+                const float backlight_mult =
+                    params.backlight_glare > 0.001f ? params.backlight_glare : 0.8f;
                 float glare_angle_factor =
                     clamp01(
                         (0.5f + std::sin(glare_angle) * 0.5f) *
-                        (glare_farside ? 1.2f * 0.8f : 1.2f) *
+                        (glare_farside ? 1.2f * backlight_mult : 1.2f) *
                         (0.9f * params.light_intensity));
+                const float glare_exponent =
+                    params.glare_convergence > 0.001f ? (0.5f + params.glare_convergence * 1.2f) : 1.1f;
                 glare_angle_factor = clamp01(
-                    std::pow(glare_angle_factor, 1.1f));
+                    std::pow(glare_angle_factor, glare_exponent));
 
                 // Port the active shader's LCH glare coloration. This raises
                 // perceptual lightness and chroma along the angular lobe
@@ -633,15 +921,22 @@ PF_Err globalSetup(PF_InData* in_data, PF_OutData* out_data) {
         GLASS_BUILD_VERSION);
 
     out_data->out_flags =
+        PF_OutFlag_PIX_INDEPENDENT |
         PF_OutFlag_DEEP_COLOR_AWARE |
         PF_OutFlag_USE_OUTPUT_EXTENT |
         PF_OutFlag_SEND_UPDATE_PARAMS_UI;
     out_data->out_flags2 =
         PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG |
+        PF_OutFlag2_REVEALS_ZERO_ALPHA |
         PF_OutFlag2_SUPPORTS_SMART_RENDER |
         PF_OutFlag2_FLOAT_COLOR_AWARE |
         PF_OutFlag2_DEPENDS_ON_UNREFERENCED_MASKS |
-        PF_OutFlag2_SUPPORTS_THREADED_RENDERING;
+        PF_OutFlag2_SUPPORTS_THREADED_RENDERING
+#if defined(BETTER_GLASS_ENABLE_CUDA)
+        | PF_OutFlag2_SUPPORTS_GPU_RENDER_F32
+        | PF_OutFlag2_SUPPORTS_DIRECTX_RENDERING
+#endif
+        ;
     PF_Handle global_handle =
         suites.HandleSuite1()->host_new_handle(sizeof(GlassGlobalData));
     if (!global_handle) {
@@ -888,52 +1183,124 @@ PF_Err paramsSetup(PF_InData* in_data, PF_OutData* out_data) {
     PF_ParamDef def;
     AEFX_CLR_STRUCT(def);
 
+    PF_ADD_POPUP(
+        "Render Mode",
+        3,
+        GLASS_RENDER_MODE_AUTO,
+        "Auto|GPU (Hardware)|CPU (Software)",
+        DISK_RENDER_MODE);
+
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_LAYER(
+        "Glass Shape Layer",
+        PF_LayerDefault_MYSELF,
+        DISK_MATTE_SOURCE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_CHECKBOX(
+        "Enable Shape Layer",
+        "On",
+        TRUE,
+        0,
+        DISK_MATTE_ACTIVE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_CHECKBOX(
+        "Invert Shape",
+        "On",
+        FALSE,
+        0,
+        DISK_MATTE_INVERT);
+
+    // Optical Controls Group
+    AEFX_CLR_STRUCT(def);
     def.flags = PF_ParamFlag_START_COLLAPSED;
-    PF_ADD_TOPIC("Light", DISK_LIGHT_START);
+    PF_ADD_TOPIC("Optical Controls", DISK_OPTICAL_START);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Refraction", 0, 1000000, 0, 100, 70,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_REFRACTION);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Depth", 0, 1000000, 0, 100, 40,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_DEPTH);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Dispersion", 0, 1000000, 0, 100, 50,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_DISPERSION);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Frost", 0, 1000000, 0, 100, 0,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_FROST);
+    AEFX_CLR_STRUCT(def);
+    PF_END_TOPIC(DISK_OPTICAL_END);
+
+    // Light & Glare Group
+    AEFX_CLR_STRUCT(def);
+    def.flags = PF_ParamFlag_START_COLLAPSED;
+    PF_ADD_TOPIC("Light & Glare", DISK_LIGHT_START);
     AEFX_CLR_STRUCT(def);
     PF_ADD_ANGLE("Light Angle", -45.0f, DISK_LIGHT_ANGLE);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Light Intensity", 0, 400, 0, 200, 100,
+        "Light Intensity", 0, 1000000, 0, 200, 100,
         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_LIGHT_INTENSITY);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Fresnel Range", 0, 1000000, 0, 100, 30,
+        PF_Precision_TENTHS, 0, 0, DISK_FRESNEL_RANGE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Fresnel Hardness", 0, 1000000, 0, 100, 20,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_FRESNEL_HARDNESS);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Glare Range", 0, 1000000, 0, 100, 30,
+        PF_Precision_TENTHS, 0, 0, DISK_GLARE_RANGE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Glare Convergence", 0, 1000000, 0, 100, 50,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_GLARE_CONVERGENCE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Backlight Glare", 0, 1000000, 0, 100, 80,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_BACKLIGHT_GLARE);
     AEFX_CLR_STRUCT(def);
     PF_END_TOPIC(DISK_LIGHT_END);
 
+    // Color & Tinting Group
+    AEFX_CLR_STRUCT(def);
+    def.flags = PF_ParamFlag_START_COLLAPSED;
+    PF_ADD_TOPIC("Color & Tinting", DISK_COLOR_START);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_COLOR(
+        "Tint Color",
+        255, 255, 255,
+        DISK_TINT_COLOR);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Refraction", 0, 200, 0, 100, 70,
-        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_REFRACTION);
+        "Tint Intensity", 0, 1000000, 0, 100, 0,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_TINT_INTENSITY);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Depth", 0, 200, 0, 100, 40,
-        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_DEPTH);
+        "Refraction Saturation", 0, 1000000, 0, 200, 100,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_SATURATION);
     AEFX_CLR_STRUCT(def);
-    PF_ADD_FLOAT_SLIDERX(
-        "Dispersion", 0, 200, 0, 100, 50,
-        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_DISPERSION);
-    AEFX_CLR_STRUCT(def);
-    PF_ADD_FLOAT_SLIDERX(
-        "Frost", 0, 100, 0, 100, 0,
-        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_FROST);
-    AEFX_CLR_STRUCT(def);
-    PF_ADD_FLOAT_SLIDERX(
-        "Splay", 0, 100, 0, 100, 0,
-        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_SPLAY);
+    PF_END_TOPIC(DISK_COLOR_END);
 
+    // Adjustments Group
     AEFX_CLR_STRUCT(def);
     def.flags = PF_ParamFlag_START_COLLAPSED;
     PF_ADD_TOPIC("Adjustments", DISK_ADJUSTMENTS_START);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Magnify", 0, 200, 0, 100, 0,
+        "Magnify", 0, 1000000, 0, 100, 0,
         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_MAGNIFY);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Effect Scale", 0.05, 8, 0.1, 4, 1,
+        "Effect Scale", 0.05, 1000000, 0.1, 4, 1,
         PF_Precision_HUNDREDTHS, 0, 0, DISK_EFFECT_SCALE);
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX(
-        "Rim Scale", 0.05, 8, 0.1, 4, 1,
+        "Rim Scale", 0.05, 1000000, 0.1, 4, 1,
         PF_Precision_HUNDREDTHS, 0, 0, DISK_RIM_SCALE);
     AEFX_CLR_STRUCT(def);
     PF_END_TOPIC(DISK_ADJUSTMENTS_END);
@@ -1642,25 +2009,48 @@ PF_Err preRender(
     }
 
     render_params->output_rect = extra->input->output_request.rect;
+    ERR(checkoutPopup(in_data, GLASS_RENDER_MODE, &render_params->render_mode));
     ERR(checkoutFloat(in_data, GLASS_REFRACTION, &render_params->refraction));
     ERR(checkoutFloat(in_data, GLASS_DEPTH, &render_params->depth));
     ERR(checkoutFloat(in_data, GLASS_DISPERSION, &render_params->dispersion));
     ERR(checkoutFloat(in_data, GLASS_FROST, &render_params->frost));
-    ERR(checkoutFloat(in_data, GLASS_SPLAY, &render_params->splay));
+    ERR(checkoutAngle(in_data, GLASS_LIGHT_ANGLE, &render_params->light_angle_radians));
+    ERR(checkoutFloat(in_data, GLASS_LIGHT_INTENSITY, &render_params->light_intensity));
+    ERR(checkoutFloat(in_data, GLASS_FRESNEL_RANGE, &render_params->fresnel_range));
+    ERR(checkoutFloat(in_data, GLASS_FRESNEL_HARDNESS, &render_params->fresnel_hardness));
+    ERR(checkoutFloat(in_data, GLASS_GLARE_RANGE, &render_params->glare_range));
+    ERR(checkoutFloat(in_data, GLASS_GLARE_CONVERGENCE, &render_params->glare_convergence));
+    ERR(checkoutFloat(in_data, GLASS_BACKLIGHT_GLARE, &render_params->backlight_glare));
+    ERR(checkoutColor(in_data, GLASS_TINT_COLOR, &render_params->tint_r, &render_params->tint_g, &render_params->tint_b));
+    ERR(checkoutFloat(in_data, GLASS_TINT_INTENSITY, &render_params->tint_intensity));
+    ERR(checkoutFloat(in_data, GLASS_SATURATION, &render_params->saturation));
     ERR(checkoutFloat(in_data, GLASS_MAGNIFY, &render_params->magnify));
     ERR(checkoutFloat(in_data, GLASS_EFFECT_SCALE, &render_params->effect_scale));
     ERR(checkoutFloat(in_data, GLASS_RIM_SCALE, &render_params->rim_scale));
-    ERR(checkoutAngle(in_data, GLASS_LIGHT_ANGLE, &render_params->light_angle_radians));
-    ERR(checkoutFloat(in_data, GLASS_LIGHT_INTENSITY, &render_params->light_intensity));
+    ERR(checkoutBoolean(
+        in_data,
+        GLASS_MATTE_ACTIVE,
+        &render_params->use_alpha_matte));
+    ERR(checkoutBoolean(
+        in_data,
+        GLASS_MATTE_INVERT,
+        &render_params->invert_matte));
 
     render_params->refraction /= 100.0f;
     render_params->depth /= 100.0f;
     render_params->dispersion /= 100.0f;
-    render_params->frost /= 100.0f;
-    render_params->splay /= 100.0f;
+    render_params->frost =
+        std::max(0.0f, render_params->frost / 100.0f);
     render_params->magnify =
         std::max(0.0f, render_params->magnify / 100.0f);
     render_params->light_intensity /= 100.0f;
+    if (render_params->fresnel_range <= 0.001f) render_params->fresnel_range = 30.0f;
+    render_params->fresnel_hardness /= 100.0f;
+    if (render_params->glare_range <= 0.001f) render_params->glare_range = 30.0f;
+    render_params->glare_convergence /= 100.0f;
+    render_params->backlight_glare /= 100.0f;
+    render_params->tint_intensity /= 100.0f;
+    render_params->saturation /= 100.0f;
     render_params->canvas_width = std::max<A_long>(1, in_data->width);
     render_params->canvas_height = std::max<A_long>(1, in_data->height);
     render_params->shape_rect = {
@@ -1704,17 +2094,29 @@ PF_Err preRender(
         effect_scale *
         max_ray_scale *
         max_normal_response;
+    const A_long maximum_useful_blur_radius =
+        std::max(
+            render_params->canvas_width,
+            render_params->canvas_height);
     const A_long blur_target_radius =
         render_params->frost > 0.0f
             ? std::max<A_long>(
                   1,
-                  static_cast<A_long>(std::ceil(
-                      render_params->frost * 60.0f)))
+                  std::min<A_long>(
+                      maximum_useful_blur_radius,
+                      static_cast<A_long>(std::ceil(
+                          render_params->frost * 200.0f))))
             : 0;
     const float required_radius =
         3.0f + max_refraction +
         static_cast<float>(blur_target_radius);
-    const A_long expansion = static_cast<A_long>(std::ceil(required_radius));
+    const float maximum_useful_expansion =
+        static_cast<float>(
+            std::max(
+                render_params->canvas_width,
+                render_params->canvas_height));
+    const A_long expansion = static_cast<A_long>(
+        std::ceil(std::min(required_radius, maximum_useful_expansion)));
     PF_RenderRequest request = extra->input->output_request;
 
     // Magnification samples toward the pane center. Include both the original
@@ -1756,6 +2158,9 @@ PF_Err preRender(
         std::max(output_request.bottom, magnified_rect.bottom)
     };
     request.rect = expandRect(request.rect, expansion);
+    request.rect = intersectRect(
+        request.rect,
+        PF_LRect{0, 0, render_params->canvas_width, render_params->canvas_height});
     request.preserve_rgb_of_zero_alpha = TRUE;
 
     PF_CheckoutResult backdrop_result;
@@ -1770,20 +2175,58 @@ PF_Err preRender(
         in_data->time_scale,
         &backdrop_result));
 
+    // Request the tile-local expanded rectangle for the matte source to keep AE's
+    // SmartFX disk cache minimal across preview tiles and MFR render workers.
+    PF_RenderRequest matte_request = extra->input->output_request;
+    matte_request.rect = expandRect(matte_request.rect, expansion);
+    matte_request.rect = intersectRect(
+        matte_request.rect,
+        PF_LRect{0, 0, render_params->canvas_width, render_params->canvas_height});
+    matte_request.preserve_rgb_of_zero_alpha = FALSE;
+    PF_CheckoutResult matte_result;
+    AEFX_CLR_STRUCT(matte_result);
+    if (!err && render_params->use_alpha_matte) {
+        ERR(extra->cb->checkout_layer(
+            in_data->effect_ref,
+            GLASS_MATTE_SOURCE,
+            kMatteCheckoutId,
+            &matte_request,
+            in_data->current_time,
+            in_data->time_step,
+            in_data->time_scale,
+            &matte_result));
+    }
+
     render_params->backdrop_rect = backdrop_result.max_result_rect;
+    render_params->matte_rect =
+        render_params->use_alpha_matte
+            ? matte_result.max_result_rect
+            : PF_LRect{0, 0, 0, 0};
+    if (render_params->use_alpha_matte &&
+        matte_result.max_result_rect.right >
+            matte_result.max_result_rect.left &&
+        matte_result.max_result_rect.bottom >
+            matte_result.max_result_rect.top) {
+        // Mixed mattes replace this with their measured alpha bounds during
+        // rendering. Uniform exact mattes need the complete dependency extent
+        // rather than a tile-local adjustment extent.
+        render_params->shape_rect = matte_result.max_result_rect;
+    }
     // Inputs are checked out with a sampling halo for refraction and frost,
     // but AE requires reported output extents to remain within its request.
     PF_LRect clipped_result =
         intersectRect(backdrop_result.result_rect, extra->input->output_request.rect);
-    PF_LRect clipped_max_result =
-        intersectRect(backdrop_result.max_result_rect, extra->input->output_request.rect);
-    UnionLRect(&clipped_result, &extra->output->result_rect);
-    UnionLRect(&clipped_max_result, &extra->output->max_result_rect);
+    extra->output->result_rect = clipped_result;
+    extra->output->max_result_rect = clipped_result;
 
     extra->output->pre_render_data = render_params;
     extra->output->delete_pre_render_data_func = disposePreRenderData;
 
-    // The read-only analytic edge field currently uses the CPU fallback.
+#if defined(BETTER_GLASS_ENABLE_CUDA)
+    if (render_params->render_mode != GLASS_RENDER_MODE_CPU) {
+        extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+    }
+#endif
 
     if (err) {
         std::free(render_params);
@@ -1796,19 +2239,65 @@ PF_Err preRender(
 template <typename PixelT>
 PF_Err renderTyped(
     PF_EffectWorld* backdrop_world,
+    PF_EffectWorld* matte_world,
     PF_EffectWorld* output_world,
     const GlassRenderParams& params) {
-    const WorldView<PixelT> backdrop(backdrop_world, params.backdrop_rect);
-    const WorldView<PixelT> output(output_world, params.output_rect);
-    const A_long blur_radius =
-        params.frost > 0.0f
-            ? std::max<A_long>(
-                  1,
-                  static_cast<A_long>(std::ceil(
-                      params.frost * 60.0f)))
-            : 0;
-    if (blur_radius > 0) {
-        try {
+    try {
+        const WorldView<PixelT> backdrop(
+            backdrop_world,
+            params.backdrop_rect);
+        const WorldView<PixelT> matte(
+            matte_world,
+            params.matte_rect);
+        const WorldView<PixelT> output(
+            output_world,
+            params.output_rect);
+        GlassRenderParams effective_params = params;
+        SignedDistanceFieldView alpha_field;
+        AlphaGeometryKind alpha_geometry = AlphaGeometryKind::Empty;
+        if (params.use_alpha_matte) {
+            alpha_geometry =
+                buildAlphaDistanceField(
+                    matte,
+                    matte_world,
+                    params.invert_matte != 0,
+                    &alpha_field);
+        }
+        if (params.use_alpha_matte &&
+            alpha_geometry == AlphaGeometryKind::Empty) {
+            for (A_long local_y = 0;
+                 local_y < output_world->height;
+                 ++local_y) {
+                const A_long y = output.globalY(local_y);
+                for (A_long local_x = 0;
+                     local_x < output_world->width;
+                     ++local_x) {
+                    output.writeLocal(
+                        local_x,
+                        local_y,
+                        backdrop.read(output.globalX(local_x), y));
+                }
+            }
+            return PF_Err_NONE;
+        }
+        const bool has_alpha_geometry =
+            alpha_geometry == AlphaGeometryKind::DistanceField;
+        if (has_alpha_geometry) {
+            effective_params.shape_rect = alpha_field.bounds;
+            effective_params.shape_count = 0;
+        }
+        const A_long maximum_useful_blur_radius =
+            std::max(params.canvas_width, params.canvas_height);
+        const A_long blur_radius =
+            params.frost > 0.0f
+                ? std::max<A_long>(
+                      1,
+                      std::min<A_long>(
+                          maximum_useful_blur_radius,
+                          static_cast<A_long>(std::ceil(
+                              params.frost * 200.0f))))
+                : 0;
+        if (blur_radius > 0) {
             std::vector<Color> blurred_pixels;
             buildCleanGaussianBlur(
                 backdrop,
@@ -1826,17 +2315,19 @@ PF_Err renderTyped(
                 blurred,
                 output,
                 output_world,
-                params);
-        } catch (const std::bad_alloc&) {
-            return PF_Err_OUT_OF_MEMORY;
+                effective_params,
+                has_alpha_geometry ? &alpha_field : nullptr);
+        } else {
+            renderGlass(
+                backdrop,
+                backdrop,
+                output,
+                output_world,
+                effective_params,
+                has_alpha_geometry ? &alpha_field : nullptr);
         }
-    } else {
-        renderGlass(
-            backdrop,
-            backdrop,
-            output,
-            output_world,
-            params);
+    } catch (const std::bad_alloc&) {
+        return PF_Err_OUT_OF_MEMORY;
     }
     return PF_Err_NONE;
 }
@@ -2024,7 +2515,10 @@ PF_Err smartRender(
     PF_Err err = PF_Err_NONE;
     PF_Err err2 = PF_Err_NONE;
     PF_EffectWorld* backdrop_world = nullptr;
+    PF_EffectWorld* matte_world = nullptr;
     PF_EffectWorld* output_world = nullptr;
+    bool backdrop_checked_out = false;
+    bool matte_checked_out = false;
 
     const auto* render_params =
         static_cast<const GlassRenderParams*>(extra->input->pre_render_data);
@@ -2032,9 +2526,26 @@ PF_Err smartRender(
         return PF_Err_INTERNAL_STRUCT_DAMAGED;
     }
 
+#if defined(BETTER_GLASS_ENABLE_CUDA)
+    if (render_params->render_mode != GLASS_RENDER_MODE_CPU) {
+        PF_Err gpu_err = GlassSmartRenderGPU(in_data, out_data, extra);
+        if (gpu_err == PF_Err_NONE) {
+            return PF_Err_NONE;
+        }
+    }
+#endif
+
     ERR(extra->cb->checkout_layer_pixels(
         in_data->effect_ref, kBackdropCheckoutId, &backdrop_world));
-    ERR(extra->cb->checkout_output(in_data->effect_ref, &output_world));
+    backdrop_checked_out = !err;
+    if (!err && render_params->use_alpha_matte) {
+        ERR(extra->cb->checkout_layer_pixels(
+            in_data->effect_ref, kMatteCheckoutId, &matte_world));
+        matte_checked_out = !err;
+    }
+    if (!err) {
+        ERR(extra->cb->checkout_output(in_data->effect_ref, &output_world));
+    }
 
     if (!err) {
         AEFX_SuiteScoper<PF_WorldSuite2> world_suite(
@@ -2049,18 +2560,21 @@ PF_Err smartRender(
                 case PF_PixelFormat_ARGB32:
                     ERR(renderTyped<PF_Pixel8>(
                         backdrop_world,
+                        matte_world,
                         output_world,
                         *render_params));
                     break;
                 case PF_PixelFormat_ARGB64:
                     ERR(renderTyped<PF_Pixel16>(
                         backdrop_world,
+                        matte_world,
                         output_world,
                         *render_params));
                     break;
                 case PF_PixelFormat_ARGB128:
                     ERR(renderTyped<PF_PixelFloat>(
                         backdrop_world,
+                        matte_world,
                         output_world,
                         *render_params));
                     break;
@@ -2071,7 +2585,16 @@ PF_Err smartRender(
         }
     }
 
-    ERR2(extra->cb->checkin_layer_pixels(in_data->effect_ref, kBackdropCheckoutId));
+    if (matte_checked_out) {
+        ERR2(extra->cb->checkin_layer_pixels(
+            in_data->effect_ref,
+            kMatteCheckoutId));
+    }
+    if (backdrop_checked_out) {
+        ERR2(extra->cb->checkin_layer_pixels(
+            in_data->effect_ref,
+            kBackdropCheckoutId));
+    }
     return err;
 }
 
@@ -2127,6 +2650,45 @@ PF_Err EffectMain(
             case PF_Cmd_SMART_RENDER:
                 err = smartRender(in_data, out_data, static_cast<PF_SmartRenderExtra*>(extra));
                 break;
+#if defined(BETTER_GLASS_ENABLE_CUDA)
+            case PF_Cmd_GPU_DEVICE_SETUP:
+                err = GlassGPUDeviceSetup(
+                    in_data,
+                    out_data,
+                    static_cast<PF_GPUDeviceSetupExtra*>(extra));
+                break;
+            case PF_Cmd_GPU_DEVICE_SETDOWN:
+                err = GlassGPUDeviceSetdown(
+                    in_data,
+                    out_data,
+                    static_cast<PF_GPUDeviceSetdownExtra*>(extra));
+                break;
+            case PF_Cmd_SMART_RENDER_GPU:
+                err = GlassSmartRenderGPU(
+                    in_data,
+                    out_data,
+                    static_cast<PF_SmartRenderExtra*>(extra));
+                if (err != PF_Err_NONE) {
+                    const auto* render_extra = static_cast<PF_SmartRenderExtra*>(extra);
+                    const auto* render_params = render_extra && render_extra->input
+                        ? static_cast<const GlassRenderParams*>(render_extra->input->pre_render_data)
+                        : nullptr;
+                    if (render_params &&
+                        render_params->render_mode == GLASS_RENDER_MODE_GPU &&
+                        err != PF_Err_UNRECOGNIZED_PARAM_TYPE) {
+                        PF_SPRINTF(
+                            out_data->return_msg,
+                            "Better AE Glass GPU Error: CUDA rendering failed (error %d). Falling back to CPU.",
+                            static_cast<int>(err));
+                        out_data->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
+                    }
+                    err = smartRender(
+                        in_data,
+                        out_data,
+                        static_cast<PF_SmartRenderExtra*>(extra));
+                }
+                break;
+#endif
             default:
                 break;
         }

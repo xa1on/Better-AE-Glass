@@ -1,8 +1,11 @@
 #include "BetterAEGlassGpuShared.h"
 
 #include <cuda_runtime.h>
+#include <cfloat>
 
 namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
 
 struct GColor {
     float r;
@@ -11,29 +14,118 @@ struct GColor {
     float a;
 };
 
-__device__ float saturate(float value) {
+__device__ float clamp01(float value) {
     return fminf(1.0f, fmaxf(0.0f, value));
 }
 
-__device__ float lerpValue(float a, float b, float amount) {
-    return a + (b - a) * amount;
+__device__ int clampInt(int value, int low, int high) {
+    return value < low ? low : (value > high ? high : value);
 }
 
-__device__ float smoothStepValue(float edge0, float edge1, float value) {
-    const float t = saturate((value - edge0) / (edge1 - edge0));
-    return t * t * (3.0f - 2.0f * t);
+__device__ float mixValue(float from, float to, float amount) {
+    return from + (to - from) * amount;
 }
 
-__device__ GColor lerpColor(const GColor& a, const GColor& b, float amount) {
+__device__ GColor mixColor(const GColor& from, const GColor& to, float amount) {
     return {
-        lerpValue(a.r, b.r, amount),
-        lerpValue(a.g, b.g, amount),
-        lerpValue(a.b, b.b, amount),
-        lerpValue(a.a, b.a, amount)
+        mixValue(from.r, to.r, amount),
+        mixValue(from.g, to.g, amount),
+        mixValue(from.b, to.b, amount),
+        mixValue(from.a, to.a, amount)
     };
 }
 
-__device__ GColor loadBgra(
+__device__ float smoothStep(float edge0, float edge1, float value) {
+    if (edge1 <= edge0) {
+        return value >= edge1 ? 1.0f : 0.0f;
+    }
+    const float t = clamp01((value - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__device__ float uncomandSrgb(float value) {
+    return value > 0.04045f
+               ? powf((value + 0.055f) / 1.055f, 2.4f)
+               : value / 12.92f;
+}
+
+__device__ float compandRgb(float value) {
+    return value <= 0.0031308f
+               ? 12.92f * value
+               : 1.055f * powf(value, 1.0f / 2.4f) - 0.055f;
+}
+
+__device__ float xyzToLabComponent(float value) {
+    return value > 0.00885645167f
+               ? powf(value, 1.0f / 3.0f)
+               : 7.78703703704f * value + 0.13793103448f;
+}
+
+__device__ float labToXyzComponent(float value) {
+    return value > 0.206897f
+               ? value * value * value
+               : 0.12841854934f * (value - 0.137931034f);
+}
+
+__device__ GColor srgbToLch(const GColor& srgb) {
+    const float r = uncomandSrgb(srgb.r);
+    const float g = uncomandSrgb(srgb.g);
+    const float b = uncomandSrgb(srgb.b);
+    const float x = r * 0.4124f + g * 0.3576f + b * 0.1805f;
+    const float y = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+    const float z = r * 0.0193f + g * 0.1192f + b * 0.9505f;
+    const float fx = xyzToLabComponent(x / 0.95045592705f);
+    const float fy = xyzToLabComponent(y);
+    const float fz = xyzToLabComponent(z / 1.08905775076f);
+    const float lab_l = 116.0f * fy - 16.0f;
+    const float lab_a = 500.0f * (fx - fy);
+    const float lab_b = 200.0f * (fy - fz);
+    return {
+        lab_l,
+        sqrtf(lab_a * lab_a + lab_b * lab_b),
+        atan2f(lab_b, lab_a) * 57.2957795131f,
+        srgb.a
+    };
+}
+
+__device__ GColor lchToSrgb(const GColor& lch) {
+    constexpr float degrees_to_radians = 0.01745329251f;
+    const float lab_a = lch.g * cosf(lch.b * degrees_to_radians);
+    const float lab_b = lch.g * sinf(lch.b * degrees_to_radians);
+    const float w = (lch.r + 16.0f) / 116.0f;
+    const float x =
+        0.95045592705f * labToXyzComponent(w + lab_a / 500.0f);
+    const float y = labToXyzComponent(w);
+    const float z =
+        1.08905775076f * labToXyzComponent(w - lab_b / 200.0f);
+    const float linear_r =
+        x * 3.2406255f + y * -1.537208f + z * -0.4986286f;
+    const float linear_g =
+        x * -0.9689307f + y * 1.8757561f + z * 0.0415175f;
+    const float linear_b =
+        x * 0.0557101f + y * -0.2040211f + z * 1.0569959f;
+    return {
+        compandRgb(linear_r),
+        compandRgb(linear_g),
+        compandRgb(linear_b),
+        lch.a
+    };
+}
+
+__device__ GColor loadBgraLocal(
+    const float* pixels,
+    int pitch,
+    int width,
+    int height,
+    int x,
+    int y) {
+    const int local_x = clampInt(x, 0, width - 1);
+    const int local_y = clampInt(y, 0, height - 1);
+    const float4 px = reinterpret_cast<const float4*>(pixels)[local_y * pitch + local_x];
+    return {px.z, px.y, px.x, px.w};
+}
+
+__device__ GColor loadBgraGlobal(
     const float* pixels,
     int pitch,
     int width,
@@ -42,10 +134,13 @@ __device__ GColor loadBgra(
     int origin_y,
     int global_x,
     int global_y) {
-    const int x = max(0, min(width - 1, global_x - origin_x));
-    const int y = max(0, min(height - 1, global_y - origin_y));
-    const float* pixel = pixels + (y * pitch + x) * 4;
-    return {pixel[2], pixel[1], pixel[0], pixel[3]};
+    return loadBgraLocal(
+        pixels,
+        pitch,
+        width,
+        height,
+        global_x - origin_x,
+        global_y - origin_y);
 }
 
 __device__ GColor bilinearBgra(
@@ -57,108 +152,511 @@ __device__ GColor bilinearBgra(
     int origin_y,
     float x,
     float y) {
-    const int x0 = static_cast<int>(floorf(x));
-    const int y0 = static_cast<int>(floorf(y));
-    const float tx = x - x0;
-    const float ty = y - y0;
-    const GColor c00 = loadBgra(
+    const float safe_x = fmaxf(
+        static_cast<float>(origin_x),
+        fminf(
+            static_cast<float>(origin_x + width - 1),
+            x));
+    const float safe_y = fmaxf(
+        static_cast<float>(origin_y),
+        fminf(
+            static_cast<float>(origin_y + height - 1),
+            y));
+    const int x0 = static_cast<int>(floorf(safe_x));
+    const int y0 = static_cast<int>(floorf(safe_y));
+    const float tx = safe_x - static_cast<float>(x0);
+    const float ty = safe_y - static_cast<float>(y0);
+    const GColor c00 = loadBgraGlobal(
         pixels, pitch, width, height, origin_x, origin_y, x0, y0);
-    const GColor c10 = loadBgra(
+    const GColor c10 = loadBgraGlobal(
         pixels, pitch, width, height, origin_x, origin_y, x0 + 1, y0);
-    const GColor c01 = loadBgra(
+    const GColor c01 = loadBgraGlobal(
         pixels, pitch, width, height, origin_x, origin_y, x0, y0 + 1);
-    const GColor c11 = loadBgra(
+    const GColor c11 = loadBgraGlobal(
         pixels, pitch, width, height, origin_x, origin_y, x0 + 1, y0 + 1);
-    return lerpColor(
-        lerpColor(c00, c10, tx),
-        lerpColor(c01, c11, tx),
+    return mixColor(
+        mixColor(c00, c10, tx),
+        mixColor(c01, c11, tx),
         ty);
 }
 
-__device__ unsigned int hash2d(int x, int y) {
-    unsigned int h = static_cast<unsigned int>(x) * 0x8da6b343u;
-    h ^= static_cast<unsigned int>(y) * 0xd8163841u;
-    h ^= h >> 13;
-    h *= 0xcb1ab31fu;
-    return h ^ (h >> 16);
-}
-
-__device__ GColor frostSample(
-    const float* backdrop,
-    const GlassGpuParams& p,
+__device__ float roundedSuperellipseSdf(
     float x,
     float y,
-    int seed_x,
-    int seed_y) {
-    GColor result = bilinearBgra(
-        backdrop,
-        p.backdrop_pitch,
-        p.backdrop_width,
-        p.backdrop_height,
-        p.backdrop_origin_x,
-        p.backdrop_origin_y,
-        x,
-        y);
-    const float radius = p.frost_radius * fmaxf(0.05f, p.effect_scale);
-    if (p.frost <= 0.0001f || radius <= 0.01f) {
-        return result;
+    float center_x,
+    float center_y,
+    float half_width,
+    float half_height,
+    float corner_radius) {
+    const float px = x - center_x;
+    const float py = y - center_y;
+    const float radius = fmaxf(
+        0.0f,
+        fminf(corner_radius, fminf(half_width, half_height)));
+    const float dx = fabsf(px) - half_width;
+    const float dy = fabsf(py) - half_height;
+
+    if (radius > 0.0f && dx > -radius && dy > -radius) {
+        const float corner_x = fabsf(px) - (half_width - radius);
+        const float corner_y = fabsf(py) - (half_height - radius);
+        constexpr float exponent = 5.0f;
+        return powf(
+                   powf(fabsf(corner_x), exponent) +
+                       powf(fabsf(corner_y), exponent),
+                   1.0f / exponent) -
+               radius;
     }
 
-    constexpr float offsets[8][2] = {
-        {0.9239f, 0.3827f}, {-0.3827f, 0.9239f},
-        {-0.9239f, -0.3827f}, {0.3827f, -0.9239f},
-        {0.2588f, 0.9659f}, {-0.9659f, 0.2588f},
-        {-0.2588f, -0.9659f}, {0.9659f, -0.2588f}
-    };
-    const float rotation =
-        static_cast<float>(hash2d(seed_x, seed_y) & 0xffffu) *
-        (6.28318530718f / 65535.0f);
-    const float cs = cosf(rotation);
-    const float sn = sinf(rotation);
-    GColor accumulated = result;
-    for (int i = 0; i < 8; ++i) {
-        const float ox = (offsets[i][0] * cs - offsets[i][1] * sn) * radius;
-        const float oy = (offsets[i][0] * sn + offsets[i][1] * cs) * radius;
-        const GColor sample = bilinearBgra(
-            backdrop,
-            p.backdrop_pitch,
-            p.backdrop_width,
-            p.backdrop_height,
-            p.backdrop_origin_x,
-            p.backdrop_origin_y,
-            x + ox,
-            y + oy);
-        accumulated.r += sample.r;
-        accumulated.g += sample.g;
-        accumulated.b += sample.b;
-        accumulated.a += sample.a;
-    }
-    accumulated.r /= 9.0f;
-    accumulated.g /= 9.0f;
-    accumulated.b /= 9.0f;
-    accumulated.a /= 9.0f;
-    return lerpColor(result, accumulated, p.frost);
+    const float outside_x = fmaxf(dx, 0.0f);
+    const float outside_y = fmaxf(dy, 0.0f);
+    return fminf(fmaxf(dx, dy), 0.0f) +
+           sqrtf(outside_x * outside_x + outside_y * outside_y);
 }
 
-__device__ float sourceAlpha(
-    const float* source,
+__device__ float ellipseSdf(
+    float x,
+    float y,
+    float half_width,
+    float half_height) {
+    const float safe_width = fmaxf(0.0001f, half_width);
+    const float safe_height = fmaxf(0.0001f, half_height);
+    const float nx = x / safe_width;
+    const float ny = y / safe_height;
+    return (sqrtf(nx * nx + ny * ny) - 1.0f) *
+           fminf(safe_width, safe_height);
+}
+
+
+
+__device__ float analyticSceneSdf(const GlassGpuParams& p, float x, float y) {
+    if (p.shape_count <= 0) {
+        return roundedSuperellipseSdf(
+            x,
+            y,
+            p.shape_center_x,
+            p.shape_center_y,
+            p.shape_half_width,
+            p.shape_half_height,
+            fminf(p.shape_half_width, p.shape_half_height));
+    }
+
+    float merged_distance = 0.0f;
+    bool has_distance = false;
+    for (int index = 0; index < p.shape_count; ++index) {
+        const GlassGpuShapeDescriptor& shape = p.shapes[index];
+        const float dx = x - shape.center_x;
+        const float dy = y - shape.center_y;
+        const float cosine = cosf(shape.rotation_radians);
+        const float sine = sinf(shape.rotation_radians);
+        const float local_x = cosine * dx + sine * dy;
+        const float local_y = -sine * dx + cosine * dy;
+        const float distance =
+            shape.type == 2
+                ? ellipseSdf(
+                      local_x,
+                      local_y,
+                      shape.half_width,
+                      shape.half_height)
+                : roundedSuperellipseSdf(
+                      local_x,
+                      local_y,
+                      0.0f,
+                      0.0f,
+                      shape.half_width,
+                      shape.half_height,
+                      shape.corner_radius);
+        merged_distance =
+            has_distance
+                ? fminf(merged_distance, distance)
+                : distance;
+        has_distance = true;
+    }
+    return merged_distance;
+}
+
+__device__ float alphaSceneSdf(
+    const float* alpha_input,
+    const float* alpha_distance,
+    const unsigned int* alpha_state,
     const GlassGpuParams& p,
-    int x,
-    int y) {
-    return saturate(loadBgra(
-        source,
-        p.source_pitch,
-        p.source_width,
-        p.source_height,
-        p.source_origin_x,
-        p.source_origin_y,
-        x,
-        y).a);
+    float global_x,
+    float global_y) {
+    if (!p.use_alpha_matte ||
+        !alpha_input ||
+        !alpha_distance ||
+        !alpha_state) {
+        return analyticSceneSdf(p, global_x, global_y);
+    }
+    const unsigned int coverage_state = *alpha_state & 3u;
+    if (coverage_state == 1u) {
+        return roundedSuperellipseSdf(
+            global_x,
+            global_y,
+            static_cast<float>(p.alpha_origin_x) +
+                static_cast<float>(p.alpha_width) * 0.5f,
+            static_cast<float>(p.alpha_origin_y) +
+                static_cast<float>(p.alpha_height) * 0.5f,
+            static_cast<float>(p.alpha_width) * 0.5f,
+            static_cast<float>(p.alpha_height) * 0.5f,
+            0.0f);
+    }
+    if (coverage_state != 3u) {
+        return analyticSceneSdf(p, global_x, global_y);
+    }
+
+    const int local_x = clampInt(
+        static_cast<int>(floorf(global_x)) - p.alpha_origin_x,
+        0,
+        p.alpha_width - 1);
+    const int local_y = clampInt(
+        static_cast<int>(floorf(global_y)) - p.alpha_origin_y,
+        0,
+        p.alpha_height - 1);
+    const float* source =
+        alpha_input +
+        (local_y * p.alpha_pitch + local_x) * 4;
+    const float alpha = clamp01(source[3]);
+    bool touches_opposite_coverage = false;
+    const bool inside = alpha > 0.001f;
+    for (int offset_y = -1;
+         offset_y <= 1 && !touches_opposite_coverage;
+         ++offset_y) {
+        for (int offset_x = -1;
+             offset_x <= 1 && !touches_opposite_coverage;
+             ++offset_x) {
+            if ((offset_x == 0 && offset_y == 0) ||
+                local_x + offset_x < 0 ||
+                local_x + offset_x >= p.alpha_width ||
+                local_y + offset_y < 0 ||
+                local_y + offset_y >= p.alpha_height) {
+                continue;
+            }
+            const float* neighbor =
+                alpha_input +
+                ((local_y + offset_y) * p.alpha_pitch +
+                 local_x + offset_x) *
+                    4;
+            touches_opposite_coverage =
+                (clamp01(neighbor[3]) > 0.001f) != inside;
+        }
+    }
+    if (touches_opposite_coverage &&
+        alpha > 0.001f &&
+        alpha < 0.999f) {
+        return inside
+                   ? -fminf(0.5f, fmaxf(0.001f, alpha))
+                   : fminf(0.5f, fmaxf(0.001f, 1.0f - alpha));
+    }
+
+    const float* field =
+        alpha_distance +
+        (local_y * p.alpha_field_pitch + local_x) * 4;
+    if (field[2] < 0.5f) {
+        return analyticSceneSdf(p, global_x, global_y);
+    }
+    const float dx =
+        (global_x - static_cast<float>(p.alpha_origin_x)) - field[0];
+    const float dy =
+        (global_y - static_cast<float>(p.alpha_origin_y)) - field[1];
+    const float distance = sqrtf(dx * dx + dy * dy) + 0.5f;
+    return inside ? -distance : distance;
+}
+
+__device__ void effectiveShapeCenter(
+    const unsigned int* alpha_state,
+    const GlassGpuParams& p,
+    float* center_x,
+    float* center_y) {
+    *center_x = p.shape_center_x;
+    *center_y = p.shape_center_y;
+    if (!p.use_alpha_matte || !alpha_state) {
+        return;
+    }
+    const unsigned int coverage_state = *alpha_state & 3u;
+    if (coverage_state == 1u) {
+        *center_x =
+            static_cast<float>(p.alpha_origin_x) +
+            static_cast<float>(p.alpha_width) * 0.5f;
+        *center_y =
+            static_cast<float>(p.alpha_origin_y) +
+            static_cast<float>(p.alpha_height) * 0.5f;
+        return;
+    }
+    if (coverage_state != 3u) {
+        return;
+    }
+    const unsigned int minimum_x = alpha_state[1];
+    const unsigned int minimum_y = alpha_state[2];
+    const unsigned int maximum_x = alpha_state[3];
+    const unsigned int maximum_y = alpha_state[4];
+    if (minimum_x > maximum_x || minimum_y > maximum_y) {
+        return;
+    }
+    *center_x =
+        static_cast<float>(p.alpha_origin_x) +
+        0.5f * static_cast<float>(minimum_x + maximum_x + 1u);
+    *center_y =
+        static_cast<float>(p.alpha_origin_y) +
+        0.5f * static_cast<float>(minimum_y + maximum_y + 1u);
+}
+
+__device__ float liquidGlassIor(float refraction) {
+    return 1.0f + fmaxf(0.0f, refraction) * (4.0f / 7.0f);
+}
+
+__device__ float liquidGlassEdgeFactor(
+    float inside_distance,
+    float thickness,
+    float ior) {
+    if (inside_distance >= thickness || thickness <= 0.0f || ior <= 1.0f) {
+        return 0.0f;
+    }
+    const float edge_ratio =
+        clamp01(1.0f - fmaxf(0.0f, inside_distance) / thickness);
+    const float theta_i = asinf(edge_ratio * edge_ratio);
+    const float theta_t = asinf(clamp01(sinf(theta_i) / ior));
+    return fmaxf(0.0f, tanf(theta_i - theta_t));
+}
+
+__device__ float liquidGlassRayScale(float dispersion, float channel_offset) {
+    const float gain = fmaxf(0.0f, dispersion) * 14.0f;
+    return fmaxf(0.05f, 1.0f - channel_offset * gain);
+}
+
+__device__ float liquidGlassRimResponse(
+    float inside_distance,
+    float range_pixels) {
+    const float safe_range = fmaxf(0.5f, range_pixels);
+    const float response = clamp01(
+        1.0f -
+        fmaxf(0.0f, inside_distance) / 1500.0f *
+            powf(500.0f / safe_range, 2.0f) +
+        0.2f);
+    return powf(response, 5.0f);
+}
+
+__device__ float liquidGlassNormalResponse(
+    float central_difference_length,
+    float canvas_height) {
+    return fmaxf(0.0f, central_difference_length) * 0.5f *
+           1414.213562f / fmaxf(1.0f, canvas_height);
+}
+
+__device__ float centeredMagnifyCoordinate(
+    float coordinate,
+    float center,
+    float magnify) {
+    const float scale = 1.0f + fmaxf(0.0f, magnify) * 1.5f;
+    return center + (coordinate - center) / scale;
+}
+
+__global__ void gaussianHorizontalKernel(
+    const float* input,
+    float* output,
+    GlassGpuBlurParams p) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) {
+        return;
+    }
+
+    const GColor center =
+        loadBgraLocal(input, p.input_pitch, p.width, p.height, x, y);
+    GColor blurred{
+        center.r * p.weights[0],
+        center.g * p.weights[0],
+        center.b * p.weights[0],
+        center.a
+    };
+    for (int offset = 1; offset <= p.radius; offset += 2) {
+        const float w1 = p.weights[offset];
+        if (offset + 1 <= p.radius) {
+            const float w2 = p.weights[offset + 1];
+            const float w = w1 + w2;
+            const float tap_offset = static_cast<float>(offset) + (w2 / (w > 1.0e-8f ? w : 1.0f));
+            const GColor left = bilinearBgra(
+                input, p.input_pitch, p.width, p.height, 0, 0,
+                static_cast<float>(x) - tap_offset, static_cast<float>(y));
+            const GColor right = bilinearBgra(
+                input, p.input_pitch, p.width, p.height, 0, 0,
+                static_cast<float>(x) + tap_offset, static_cast<float>(y));
+            blurred.r += (left.r + right.r) * w;
+            blurred.g += (left.g + right.g) * w;
+            blurred.b += (left.b + right.b) * w;
+        } else {
+            const GColor left = loadBgraLocal(
+                input, p.input_pitch, p.width, p.height, x - offset, y);
+            const GColor right = loadBgraLocal(
+                input, p.input_pitch, p.width, p.height, x + offset, y);
+            blurred.r += (left.r + right.r) * w1;
+            blurred.g += (left.g + right.g) * w1;
+            blurred.b += (left.b + right.b) * w1;
+        }
+    }
+    reinterpret_cast<float4*>(output)[y * p.output_pitch + x] =
+        make_float4(blurred.b, blurred.g, blurred.r, blurred.a);
+}
+
+__global__ void gaussianVerticalKernel(
+    const float* input,
+    float* output,
+    GlassGpuBlurParams p) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) {
+        return;
+    }
+
+    const GColor center =
+        loadBgraLocal(input, p.input_pitch, p.width, p.height, x, y);
+    GColor blurred{
+        center.r * p.weights[0],
+        center.g * p.weights[0],
+        center.b * p.weights[0],
+        center.a
+    };
+    for (int offset = 1; offset <= p.radius; offset += 2) {
+        const float w1 = p.weights[offset];
+        if (offset + 1 <= p.radius) {
+            const float w2 = p.weights[offset + 1];
+            const float w = w1 + w2;
+            const float tap_offset = static_cast<float>(offset) + (w2 / (w > 1.0e-8f ? w : 1.0f));
+            const GColor top = bilinearBgra(
+                input, p.input_pitch, p.width, p.height, 0, 0,
+                static_cast<float>(x), static_cast<float>(y) - tap_offset);
+            const GColor bottom = bilinearBgra(
+                input, p.input_pitch, p.width, p.height, 0, 0,
+                static_cast<float>(x), static_cast<float>(y) + tap_offset);
+            blurred.r += (top.r + bottom.r) * w;
+            blurred.g += (top.g + bottom.g) * w;
+            blurred.b += (top.b + bottom.b) * w;
+        } else {
+            const GColor top = loadBgraLocal(
+                input, p.input_pitch, p.width, p.height, x, y - offset);
+            const GColor bottom = loadBgraLocal(
+                input, p.input_pitch, p.width, p.height, x, y + offset);
+            blurred.r += (top.r + bottom.r) * w1;
+            blurred.g += (top.g + bottom.g) * w1;
+            blurred.b += (top.b + bottom.b) * w1;
+        }
+    }
+    reinterpret_cast<float4*>(output)[y * p.output_pitch + x] =
+        make_float4(blurred.b, blurred.g, blurred.r, blurred.a);
+}
+
+__global__ void seedAlphaDistanceKernel(
+    const float* alpha_input,
+    float* field,
+    unsigned int* alpha_state,
+    GlassGpuDistanceParams p) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) {
+        return;
+    }
+
+    const float alpha_raw = clamp01(
+        alpha_input[(y * p.alpha_pitch + x) * 4 + 3]);
+    const float alpha = p.invert_matte ? (1.0f - alpha_raw) : alpha_raw;
+    const bool inside = alpha > 0.001f;
+    atomicOr(alpha_state, inside ? 1u : 2u);
+    if (alpha > 0.001f) {
+        atomicMin(alpha_state + 1, static_cast<unsigned int>(x));
+        atomicMin(alpha_state + 2, static_cast<unsigned int>(y));
+        atomicMax(alpha_state + 3, static_cast<unsigned int>(x));
+        atomicMax(alpha_state + 4, static_cast<unsigned int>(y));
+    }
+
+    bool boundary = false;
+    constexpr int dx[4] = {-1, 1, 0, 0};
+    constexpr int dy[4] = {0, 0, -1, 1};
+    for (int direction = 0; direction < 4 && !boundary; ++direction) {
+        const int neighbor_x = x + dx[direction];
+        const int neighbor_y = y + dy[direction];
+        if (neighbor_x < 0 ||
+            neighbor_x >= p.width ||
+            neighbor_y < 0 ||
+            neighbor_y >= p.height) {
+            continue;
+        }
+        const float neighbor_alpha = clamp01(
+            alpha_input[
+                (neighbor_y * p.alpha_pitch + neighbor_x) * 4 + 3]);
+        boundary = (neighbor_alpha > 0.001f) != inside;
+    }
+
+    float* destination = field + (y * p.field_pitch + x) * 4;
+    destination[0] = static_cast<float>(x);
+    destination[1] = static_cast<float>(y);
+    destination[2] = boundary ? 1.0f : 0.0f;
+    destination[3] = alpha;
+}
+
+__global__ void initializeAlphaStateKernel(unsigned int* alpha_state) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        alpha_state[0] = 0u;
+        alpha_state[1] = 0x7fffffffu;
+        alpha_state[2] = 0x7fffffffu;
+        alpha_state[3] = 0u;
+        alpha_state[4] = 0u;
+    }
+}
+
+__global__ void jumpFloodKernel(
+    const float* input,
+    float* output,
+    GlassGpuDistanceParams p,
+    int step) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) {
+        return;
+    }
+
+    float best_x = 0.0f;
+    float best_y = 0.0f;
+    float best_distance = FLT_MAX;
+    bool valid = false;
+    for (int offset_y = -1; offset_y <= 1; ++offset_y) {
+        for (int offset_x = -1; offset_x <= 1; ++offset_x) {
+            const int sample_x = x + offset_x * step;
+            const int sample_y = y + offset_y * step;
+            if (sample_x < 0 ||
+                sample_x >= p.width ||
+                sample_y < 0 ||
+                sample_y >= p.height) {
+                continue;
+            }
+            const float* candidate =
+                input + (sample_y * p.field_pitch + sample_x) * 4;
+            if (candidate[2] < 0.5f) {
+                continue;
+            }
+            const float dx = static_cast<float>(x) - candidate[0];
+            const float dy = static_cast<float>(y) - candidate[1];
+            const float squared_distance = dx * dx + dy * dy;
+            if (squared_distance < best_distance) {
+                best_distance = squared_distance;
+                best_x = candidate[0];
+                best_y = candidate[1];
+                valid = true;
+            }
+        }
+    }
+
+    float* destination = output + (y * p.field_pitch + x) * 4;
+    destination[0] = best_x;
+    destination[1] = best_y;
+    destination[2] = valid ? 1.0f : 0.0f;
+    destination[3] = 0.0f;
 }
 
 __global__ void glassKernel(
-    const float* source,
-    const float* backdrop,
+    const float* sharp_backdrop,
+    const float* material_backdrop,
+    const float* alpha_input,
+    const float* alpha_distance,
+    const unsigned int* alpha_state,
     float* output,
     GlassGpuParams p) {
     const int local_x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -169,132 +667,216 @@ __global__ void glassKernel(
 
     const int x = p.output_origin_x + local_x;
     const int y = p.output_origin_y + local_y;
-    const float mask = saturate(loadBgra(
-        source,
-        p.source_pitch,
-        p.source_width,
-        p.source_height,
-        p.source_origin_x,
-        p.source_origin_y,
-        x,
-        y).a);
-    float* destination = output + (local_y * p.output_pitch + local_x) * 4;
-    if (mask <= 0.00001f) {
-        destination[0] = 0.0f;
-        destination[1] = 0.0f;
-        destination[2] = 0.0f;
-        destination[3] = 0.0f;
+    if (p.use_alpha_matte &&
+        alpha_state &&
+        ((*alpha_state & 3u) == 2u)) {
+        const GColor clear_backdrop = loadBgraGlobal(
+            sharp_backdrop,
+            p.backdrop_pitch,
+            p.backdrop_width,
+            p.backdrop_height,
+            p.backdrop_origin_x,
+            p.backdrop_origin_y,
+            x,
+            y);
+        float* destination =
+            output + (local_y * p.output_pitch + local_x) * 4;
+        destination[0] = clear_backdrop.b;
+        destination[1] = clear_backdrop.g;
+        destination[2] = clear_backdrop.r;
+        destination[3] = clear_backdrop.a;
         return;
     }
+    const float fx = static_cast<float>(x);
+    const float fy = static_cast<float>(y);
+    float shape_center_x = p.shape_center_x;
+    float shape_center_y = p.shape_center_y;
+    effectiveShapeCenter(
+        alpha_state,
+        p,
+        &shape_center_x,
+        &shape_center_y);
+    const float dx = fx - shape_center_x;
+    const float dy = fy - shape_center_y;
+    const float signed_distance = alphaSceneSdf(
+        alpha_input,
+        alpha_distance,
+        alpha_state,
+        p,
+        fx,
+        fy);
+    const float inside_distance = fmaxf(0.0f, -signed_distance);
 
-    const int normal_step = max(
-        1,
-        static_cast<int>(ceilf(
-            (2.0f + p.depth * 28.0f) * fmaxf(0.05f, p.effect_scale))));
-    const int inner_step = max(1, normal_step / 2);
-    const float alpha_left = sourceAlpha(source, p, x - normal_step, y);
-    const float alpha_right = sourceAlpha(source, p, x + normal_step, y);
-    const float alpha_up = sourceAlpha(source, p, x, y - normal_step);
-    const float alpha_down = sourceAlpha(source, p, x, y + normal_step);
-    const float alpha_up_left =
-        sourceAlpha(source, p, x - normal_step, y - normal_step);
-    const float alpha_up_right =
-        sourceAlpha(source, p, x + normal_step, y - normal_step);
-    const float alpha_down_left =
-        sourceAlpha(source, p, x - normal_step, y + normal_step);
-    const float alpha_down_right =
-        sourceAlpha(source, p, x + normal_step, y + normal_step);
-    const float inner_left = sourceAlpha(source, p, x - inner_step, y);
-    const float inner_right = sourceAlpha(source, p, x + inner_step, y);
-    const float inner_up = sourceAlpha(source, p, x, y - inner_step);
-    const float inner_down = sourceAlpha(source, p, x, y + inner_step);
+    constexpr float normal_step = 1.5f;
+    const float left_top = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx - normal_step, fy - normal_step);
+    const float left = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx - normal_step, fy);
+    const float left_bottom = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx - normal_step, fy + normal_step);
+    const float right_top = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx + normal_step, fy - normal_step);
+    const float right = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx + normal_step, fy);
+    const float right_bottom = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx + normal_step, fy + normal_step);
+    const float top = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx, fy - normal_step);
+    const float bottom = alphaSceneSdf(
+        alpha_input, alpha_distance, alpha_state, p,
+        fx, fy + normal_step);
+    const float sobel_scale = 1.0f / (4.0f * normal_step);
     float nx =
-        (alpha_left - alpha_right) +
-        0.5f * (alpha_up_left + alpha_down_left -
-                alpha_up_right - alpha_down_right) +
-        0.45f * (inner_left - inner_right);
+        (right_top + 2.0f * right + right_bottom -
+         left_top - 2.0f * left - left_bottom) *
+        sobel_scale;
     float ny =
-        (alpha_up - alpha_down) +
-        0.5f * (alpha_up_left + alpha_up_right -
-                alpha_down_left - alpha_down_right) +
-        0.45f * (inner_up - inner_down);
+        (left_bottom + 2.0f * bottom + right_bottom -
+         left_top - 2.0f * top - right_top) *
+        sobel_scale;
     const float normal_length = sqrtf(nx * nx + ny * ny);
+    const float normal_response =
+        liquidGlassNormalResponse(
+            normal_length,
+            static_cast<float>(p.canvas_height));
     if (normal_length > 0.00001f) {
         nx /= normal_length;
         ny /= normal_length;
     } else {
-        nx = 0.0f;
-        ny = 0.0f;
+        const float radial_length =
+            fmaxf(0.00001f, sqrtf(dx * dx + dy * dy));
+        nx = dx / radial_length;
+        ny = dy / radial_length;
     }
 
-    const float outer_coverage =
-        (alpha_left + alpha_right + alpha_up + alpha_down +
-         alpha_up_left + alpha_up_right + alpha_down_left + alpha_down_right) /
-        8.0f;
-    const float inner_coverage =
-        0.25f * (inner_left + inner_right + inner_up + inner_down);
-    const float boundary_signal =
-        saturate(1.0f - (outer_coverage * 0.68f + inner_coverage * 0.32f));
-    const float bevel_base = smoothStepValue(0.015f, 0.72f, boundary_signal);
-    const float bevel = powf(
-        bevel_base,
-        0.55f + (1.0f - p.edge_softness) * 1.45f);
-    const float rim = powf(
-        bevel,
-        2.5f + (1.0f - p.edge_softness) * 3.5f);
-    const float radial_x = (x - p.shape_center_x) / p.shape_half_width;
-    const float radial_y = (y - p.shape_center_y) / p.shape_half_height;
-    const float magnify_scale = p.magnify * 0.15f;
-    const float refraction_pixels =
-        p.refraction * p.depth * 38.0f * fmaxf(0.05f, p.effect_scale);
-    const float refract_x =
-        x - nx * refraction_pixels * powf(bevel, 1.15f) -
-        radial_x * magnify_scale * p.shape_half_width;
-    const float refract_y =
-        y - ny * refraction_pixels * powf(bevel, 1.15f) -
-        radial_y * magnify_scale * p.shape_half_height;
-    const float separation =
-        p.dispersion * 8.0f * fmaxf(0.05f, p.rim_scale) *
-        rim;
+    const float effect_scale = fmaxf(0.05f, p.effect_scale);
+    const float thickness = fmaxf(1.0f, p.depth * 50.0f * effect_scale);
+    const float edge_factor =
+        p.depth > 0.0001f
+            ? liquidGlassEdgeFactor(
+                  inside_distance,
+                  thickness,
+                  liquidGlassIor(p.refraction))
+            : 0.0f;
+    const float refraction_scale =
+        0.05f * fmaxf(1.0f, static_cast<float>(p.canvas_height)) *
+        effect_scale;
+    const float bend_pixels = edge_factor * refraction_scale;
+    const float base_x =
+        centeredMagnifyCoordinate(fx, shape_center_x, p.magnify);
+    const float base_y =
+        centeredMagnifyCoordinate(fy, shape_center_y, p.magnify);
+    const float red_ray_scale =
+        liquidGlassRayScale(p.dispersion, -0.02f);
+    const float blue_ray_scale =
+        liquidGlassRayScale(p.dispersion, 0.02f);
 
-    const GColor red = frostSample(
-        backdrop, p, refract_x + nx * separation, refract_y + ny * separation, x, y);
-    const GColor green = frostSample(
-        backdrop, p, refract_x, refract_y, x + 17, y - 11);
-    const GColor blue = frostSample(
-        backdrop, p, refract_x - nx * separation, refract_y - ny * separation, x - 23, y + 7);
-    GColor glass{red.r, green.g, blue.b, green.a};
+    const GColor red_sample = bilinearBgra(
+        material_backdrop,
+        p.material_pitch,
+        p.backdrop_width,
+        p.backdrop_height,
+        p.backdrop_origin_x,
+        p.backdrop_origin_y,
+        base_x - nx * normal_response * bend_pixels * red_ray_scale,
+        base_y - ny * normal_response * bend_pixels * red_ray_scale);
+    const GColor green_sample = bilinearBgra(
+        material_backdrop,
+        p.material_pitch,
+        p.backdrop_width,
+        p.backdrop_height,
+        p.backdrop_origin_x,
+        p.backdrop_origin_y,
+        base_x - nx * normal_response * bend_pixels,
+        base_y - ny * normal_response * bend_pixels);
+    const GColor blue_sample = bilinearBgra(
+        material_backdrop,
+        p.material_pitch,
+        p.backdrop_width,
+        p.backdrop_height,
+        p.backdrop_origin_x,
+        p.backdrop_origin_y,
+        base_x - nx * normal_response * bend_pixels * blue_ray_scale,
+        base_y - ny * normal_response * bend_pixels * blue_ray_scale);
+    GColor glass{
+        red_sample.r,
+        green_sample.g,
+        blue_sample.b,
+        green_sample.a
+    };
+    if (p.saturation != 1.0f) {
+        const float gray = glass.r * 0.2126f + glass.g * 0.7152f + glass.b * 0.0722f;
+        glass.r = gray + (glass.r - gray) * p.saturation;
+        glass.g = gray + (glass.g - gray) * p.saturation;
+        glass.b = gray + (glass.b - gray) * p.saturation;
+    }
+    if (p.tint_intensity > 0.0001f) {
+        glass.r = mixValue(glass.r, glass.r * p.tint_r, clamp01(p.tint_intensity));
+        glass.g = mixValue(glass.g, glass.g * p.tint_g, clamp01(p.tint_intensity));
+        glass.b = mixValue(glass.b, glass.b * p.tint_b, clamp01(p.tint_intensity));
+    }
+    const GColor refracted_glass = glass;
 
-    const float gray =
-        glass.r * 0.2126f + glass.g * 0.7152f + glass.b * 0.0722f;
-    glass.r = gray + (glass.r - gray) * p.saturation;
-    glass.g = gray + (glass.g - gray) * p.saturation;
-    glass.b = gray + (glass.b - gray) * p.saturation;
-    const float frost_whitening = p.frost * p.tint * 0.22f;
-    glass.r = lerpValue(glass.r, 1.0f, frost_whitening);
-    glass.g = lerpValue(glass.g, 1.0f, frost_whitening);
-    glass.b = lerpValue(glass.b, 1.0f, frost_whitening);
+    const float rim_range =
+        p.fresnel_range > 0.001f ? p.fresnel_range : fmaxf(0.5f, 30.0f * p.rim_scale * effect_scale);
+    const float rim_response =
+        liquidGlassRimResponse(inside_distance, rim_range);
+    if (edge_factor > 0.0f) {
+        const GColor neutral_reflection{1.0f, 1.0f, 1.0f, glass.a};
+        glass = mixColor(
+            glass,
+            neutral_reflection,
+            clamp01(
+                rim_response *
+                (0.2f * p.light_intensity) *
+                0.7f *
+                normal_response));
 
-    const float light_x = cosf(p.light_angle_radians);
-    const float light_y = sinf(p.light_angle_radians);
-    const float light_dot = nx * light_x + ny * light_y;
-    const float directional = powf(
-        saturate(light_dot),
-        2.5f + p.edge_softness * 3.0f);
-    const float ambient = 0.035f;
-    const float highlight =
-        rim * (directional + ambient) *
-        p.light_intensity * p.edge_light * 0.55f;
-    const float edge_shadow =
-        rim * saturate(-light_dot) * p.edge_light * 0.10f;
-    glass.r = fmaxf(0.0f, glass.r + highlight - edge_shadow);
-    glass.g = fmaxf(0.0f, glass.g + highlight * 0.985f - edge_shadow);
-    glass.b = fmaxf(
-        0.0f,
-        glass.b + highlight * 0.96f - edge_shadow * 0.94f);
+        float normal_angle = atan2f(ny, nx);
+        if (normal_angle < 0.0f) {
+            normal_angle += 2.0f * kPi;
+        }
+        const float glare_angle =
+            (normal_angle - kPi * 0.25f + p.light_angle_radians) * 2.0f;
+        const bool glare_farside =
+            (glare_angle > kPi * 1.5f && glare_angle < kPi * 3.5f) ||
+            glare_angle < -kPi * 0.5f;
+        const float backlight_mult =
+            p.backlight_glare > 0.001f ? p.backlight_glare : 0.8f;
+        float glare_angle_factor = clamp01(
+            (0.5f + sinf(glare_angle) * 0.5f) *
+            (glare_farside ? 1.2f * backlight_mult : 1.2f) *
+            (0.9f * p.light_intensity));
+        const float glare_exponent =
+            p.glare_convergence > 0.001f ? (0.5f + p.glare_convergence * 1.2f) : 1.1f;
+        glare_angle_factor = clamp01(
+            powf(glare_angle_factor, glare_exponent));
 
-    const GColor clear_backdrop = loadBgra(
-        backdrop,
+        GColor glare_lch = srgbToLch(refracted_glass);
+        glare_lch.r +=
+            150.0f * glare_angle_factor * rim_response;
+        glare_lch.g +=
+            30.0f * glare_angle_factor * rim_response;
+        glare_lch.r = fmaxf(0.0f, fminf(120.0f, glare_lch.r));
+        const GColor glare_color = lchToSrgb(glare_lch);
+        glass = mixColor(
+            glass,
+            glare_color,
+            clamp01(
+                glare_angle_factor *
+                rim_response *
+                normal_response));
+    }
+
+    const GColor clear_backdrop = loadBgraGlobal(
+        sharp_backdrop,
         p.backdrop_pitch,
         p.backdrop_width,
         p.backdrop_height,
@@ -302,26 +884,54 @@ __global__ void glassKernel(
         p.backdrop_origin_y,
         x,
         y);
-    glass = lerpColor(clear_backdrop, glass, p.mix);
+    const float antialias_width =
+        fmaxf(0.75f, 0.001f * static_cast<float>(p.canvas_height));
+    glass = mixColor(
+        glass,
+        clear_backdrop,
+        clamp01(smoothStep(
+            -antialias_width,
+            antialias_width,
+            signed_distance)));
 
-    const float alpha = mask * p.opacity;
-    const GColor final_color{
-        glass.r * alpha,
-        glass.g * alpha,
-        glass.b * alpha,
-        alpha
-    };
-    destination[0] = fmaxf(0.0f, final_color.b);
-    destination[1] = fmaxf(0.0f, final_color.g);
-    destination[2] = fmaxf(0.0f, final_color.r);
-    destination[3] = saturate(final_color.a);
+    reinterpret_cast<float4*>(output)[local_y * p.output_pitch + local_x] =
+        make_float4(glass.b, glass.g, glass.r, 1.0f);
 }
 
 }  // namespace
 
+extern "C" cudaError_t LaunchBetterAEGlassGaussianCuda(
+    const float* input,
+    float* intermediate,
+    float* output,
+    const GlassGpuBlurParams& horizontal_params,
+    const GlassGpuBlurParams& vertical_params,
+    cudaStream_t stream) {
+    const dim3 block(16, 16);
+    const dim3 grid(
+        (horizontal_params.width + block.x - 1) / block.x,
+        (horizontal_params.height + block.y - 1) / block.y);
+    gaussianHorizontalKernel<<<grid, block, 0, stream>>>(
+        input,
+        intermediate,
+        horizontal_params);
+    cudaError_t error = cudaPeekAtLastError();
+    if (error != cudaSuccess) {
+        return error;
+    }
+    gaussianVerticalKernel<<<grid, block, 0, stream>>>(
+        intermediate,
+        output,
+        vertical_params);
+    return cudaPeekAtLastError();
+}
+
 extern "C" cudaError_t LaunchBetterAEGlassCuda(
-    const float* source,
-    const float* backdrop,
+    const float* sharp_backdrop,
+    const float* material_backdrop,
+    const float* alpha_input,
+    const float* alpha_distance,
+    const unsigned int* alpha_state,
     float* output,
     const GlassGpuParams& params,
     cudaStream_t stream) {
@@ -329,6 +939,91 @@ extern "C" cudaError_t LaunchBetterAEGlassCuda(
     const dim3 grid(
         (params.output_width + block.x - 1) / block.x,
         (params.output_height + block.y - 1) / block.y);
-    glassKernel<<<grid, block, 0, stream>>>(source, backdrop, output, params);
+    glassKernel<<<grid, block, 0, stream>>>(
+        sharp_backdrop,
+        material_backdrop,
+        alpha_input,
+        alpha_distance,
+        alpha_state,
+        output,
+        params);
     return cudaPeekAtLastError();
+}
+
+extern "C" cudaError_t LaunchBetterAEGlassAlphaDistanceCuda(
+    const float* alpha_input,
+    float* field_a,
+    float* field_b,
+    unsigned int* alpha_state,
+    const GlassGpuDistanceParams& params,
+    cudaStream_t stream) {
+    if (!alpha_input ||
+        !field_a ||
+        !field_b ||
+        !alpha_state ||
+        params.width <= 0 ||
+        params.height <= 0) {
+        return cudaErrorInvalidValue;
+    }
+
+    initializeAlphaStateKernel<<<1, 1, 0, stream>>>(alpha_state);
+    cudaError_t error = cudaPeekAtLastError();
+    if (error != cudaSuccess) {
+        return error;
+    }
+
+    const dim3 block(16, 16);
+    const dim3 grid(
+        (params.width + block.x - 1) / block.x,
+        (params.height + block.y - 1) / block.y);
+    seedAlphaDistanceKernel<<<grid, block, 0, stream>>>(
+        alpha_input,
+        field_a,
+        alpha_state,
+        params);
+    error = cudaPeekAtLastError();
+    if (error != cudaSuccess) {
+        return error;
+    }
+
+    int step = 1;
+    const int maximum_dimension =
+        params.width > params.height ? params.width : params.height;
+    while (step < maximum_dimension) {
+        step <<= 1;
+    }
+    step >>= 1;
+
+    float* source = field_a;
+    float* destination = field_b;
+    while (step >= 1) {
+        jumpFloodKernel<<<grid, block, 0, stream>>>(
+            source,
+            destination,
+            params,
+            step);
+        error = cudaPeekAtLastError();
+        if (error != cudaSuccess) {
+            return error;
+        }
+        float* temporary = source;
+        source = destination;
+        destination = temporary;
+        step >>= 1;
+    }
+
+    if (source != field_a) {
+        error = cudaMemcpy2DAsync(
+            field_a,
+            static_cast<std::size_t>(params.field_pitch) * 4u *
+                sizeof(float),
+            source,
+            static_cast<std::size_t>(params.field_pitch) * 4u *
+                sizeof(float),
+            static_cast<std::size_t>(params.width) * 4u * sizeof(float),
+            static_cast<std::size_t>(params.height),
+            cudaMemcpyDeviceToDevice,
+            stream);
+    }
+    return error;
 }

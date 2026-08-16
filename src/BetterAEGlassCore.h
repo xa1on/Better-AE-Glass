@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 namespace better_glass {
 
@@ -38,9 +40,9 @@ inline float labToXyzComponent(float value) {
 }
 
 inline Color srgbToLch(const Color& srgb) {
-    const float r = uncomandSrgb(std::max(0.0f, srgb.r));
-    const float g = uncomandSrgb(std::max(0.0f, srgb.g));
-    const float b = uncomandSrgb(std::max(0.0f, srgb.b));
+    const float r = uncomandSrgb(srgb.r);
+    const float g = uncomandSrgb(srgb.g);
+    const float b = uncomandSrgb(srgb.b);
     const float x = r * 0.4124f + g * 0.3576f + b * 0.1805f;
     const float y = r * 0.2126f + g * 0.7152f + b * 0.0722f;
     const float z = r * 0.0193f + g * 0.1192f + b * 0.9505f;
@@ -79,9 +81,9 @@ inline Color lchToSrgb(const Color& lch) {
     const float linear_b =
         x * 0.0557101f + y * -0.2040211f + z * 1.0569959f;
     return {
-        compandRgb(std::max(0.0f, linear_r)),
-        compandRgb(std::max(0.0f, linear_g)),
-        compandRgb(std::max(0.0f, linear_b)),
+        compandRgb(linear_r),
+        compandRgb(linear_g),
+        compandRgb(linear_b),
         lch.a
     };
 }
@@ -228,6 +230,258 @@ inline float smoothMin(float first, float second, float amount) {
            amount * h * (1.0f - h);
 }
 
+
+
+// Exact squared Euclidean distance transform from
+// Felzenszwalb/Huttenlocher. Infinite samples are excluded from the lower
+// envelope explicitly; allowing inf-inf into the intersection formula can
+// otherwise produce NaNs when the first feature is not at index zero.
+inline void distanceTransform1D(
+    const float* source,
+    int count,
+    float* destination,
+    std::vector<int>* locations,
+    std::vector<double>* intersections) {
+    constexpr float kInfiniteDistance = 1.0e20f;
+    int first_feature = -1;
+    for (int index = 0; index < count; ++index) {
+        if (source[index] < kInfiniteDistance * 0.5f) {
+            first_feature = index;
+            break;
+        }
+    }
+    if (first_feature < 0) {
+        std::fill(
+            destination,
+            destination + count,
+            kInfiniteDistance);
+        return;
+    }
+
+    locations->resize(static_cast<std::size_t>(count));
+    intersections->resize(static_cast<std::size_t>(count) + 1);
+    int envelope_index = 0;
+    (*locations)[0] = first_feature;
+    (*intersections)[0] = -std::numeric_limits<double>::infinity();
+    (*intersections)[1] = std::numeric_limits<double>::infinity();
+
+    for (int q = first_feature + 1; q < count; ++q) {
+        if (source[q] >= kInfiniteDistance * 0.5f) {
+            continue;
+        }
+        double intersection = 0.0;
+        while (true) {
+            const int previous = (*locations)[envelope_index];
+            intersection =
+                (static_cast<double>(source[q]) +
+                     static_cast<double>(q) * q -
+                 static_cast<double>(source[previous]) -
+                     static_cast<double>(previous) * previous) /
+                (2.0 * static_cast<double>(q - previous));
+            if (intersection > (*intersections)[envelope_index] ||
+                envelope_index == 0) {
+                break;
+            }
+            --envelope_index;
+        }
+        if (intersection <= (*intersections)[envelope_index]) {
+            (*locations)[0] = q;
+            (*intersections)[0] =
+                -std::numeric_limits<double>::infinity();
+            (*intersections)[1] =
+                std::numeric_limits<double>::infinity();
+            envelope_index = 0;
+        } else {
+            ++envelope_index;
+            (*locations)[envelope_index] = q;
+            (*intersections)[envelope_index] = intersection;
+            (*intersections)[envelope_index + 1] =
+                std::numeric_limits<double>::infinity();
+        }
+    }
+
+    envelope_index = 0;
+    for (int q = 0; q < count; ++q) {
+        while ((*intersections)[envelope_index + 1] <
+               static_cast<double>(q)) {
+            ++envelope_index;
+        }
+        const int nearest = (*locations)[envelope_index];
+        const double delta = static_cast<double>(q - nearest);
+        destination[q] = static_cast<float>(
+            delta * delta + static_cast<double>(source[nearest]));
+    }
+}
+
+struct DistanceTransformWorkspace {
+    std::vector<float> vertical;
+    std::vector<float> input_line;
+    std::vector<float> output_line;
+    std::vector<int> locations;
+    std::vector<double> intersections;
+
+    void ensureCapacity(int width, int height) {
+        const std::size_t pixel_count =
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        if (vertical.size() < pixel_count) {
+            vertical.resize(pixel_count);
+        }
+        const int maximum_dimension = std::max(width, height);
+        const std::size_t max_dim_sz = static_cast<std::size_t>(maximum_dimension);
+        if (input_line.size() < max_dim_sz) {
+            input_line.resize(max_dim_sz);
+            output_line.resize(max_dim_sz);
+            locations.resize(max_dim_sz);
+            intersections.resize(max_dim_sz + 1);
+        }
+    }
+};
+
+inline void squaredDistanceTransform(
+    const std::vector<std::uint8_t>& features,
+    int width,
+    int height,
+    std::vector<float>* result,
+    DistanceTransformWorkspace* workspace = nullptr) {
+    constexpr float kInfiniteDistance = 1.0e20f;
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(width) *
+        static_cast<std::size_t>(height);
+    result->resize(pixel_count);
+    DistanceTransformWorkspace local_workspace;
+    DistanceTransformWorkspace& ws = workspace ? *workspace : local_workspace;
+    ws.ensureCapacity(width, height);
+
+    #pragma omp parallel for schedule(static)
+    for (int x = 0; x < width; ++x) {
+        std::vector<float> input_line(height);
+        std::vector<float> output_line(height);
+        std::vector<int> locations(height);
+        std::vector<double> intersections(height + 1);
+
+        for (int y = 0; y < height; ++y) {
+            const std::size_t index =
+                static_cast<std::size_t>(y) * width + x;
+            input_line[y] = features[index] ? 0.0f : kInfiniteDistance;
+        }
+        distanceTransform1D(
+            input_line.data(),
+            height,
+            output_line.data(),
+            &locations,
+            &intersections);
+        for (int y = 0; y < height; ++y) {
+            ws.vertical[static_cast<std::size_t>(y) * width + x] =
+                output_line[y];
+        }
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < height; ++y) {
+        std::vector<float> input_line(width);
+        std::vector<float> output_line(width);
+        std::vector<int> locations(width);
+        std::vector<double> intersections(width + 1);
+
+        const std::size_t row = static_cast<std::size_t>(y) * width;
+        for (int x = 0; x < width; ++x) {
+            input_line[x] = ws.vertical[row + x];
+        }
+        distanceTransform1D(
+            input_line.data(),
+            width,
+            output_line.data(),
+            &locations,
+            &intersections);
+        for (int x = 0; x < width; ++x) {
+            (*result)[row + x] = output_line[x];
+        }
+    }
+}
+
+inline void buildSignedDistance(
+    const std::vector<std::uint8_t>& inside,
+    const std::vector<float>& alpha,
+    int width,
+    int height,
+    std::vector<float>* signed_distance) {
+    std::vector<std::uint8_t> outside(inside.size());
+    #pragma omp parallel for schedule(static)
+    for (std::int64_t index = 0; index < static_cast<std::int64_t>(inside.size()); ++index) {
+        outside[static_cast<std::size_t>(index)] = inside[static_cast<std::size_t>(index)] ? 0u : 1u;
+    }
+    std::vector<float> distance_to_inside;
+    std::vector<float> distance_to_outside;
+    DistanceTransformWorkspace workspace;
+    workspace.ensureCapacity(width, height);
+    squaredDistanceTransform(
+        inside,
+        width,
+        height,
+        &distance_to_inside,
+        &workspace);
+    squaredDistanceTransform(
+        outside,
+        width,
+        height,
+        &distance_to_outside,
+        &workspace);
+
+    signed_distance->resize(inside.size());
+    #pragma omp parallel for schedule(static)
+    for (std::int64_t index = 0; index < static_cast<std::int64_t>(inside.size()); ++index) {
+        const std::size_t i = static_cast<std::size_t>(index);
+        float distance =
+            inside[i]
+                ? -std::max(
+                      0.0f,
+                      std::sqrt(distance_to_outside[i]) - 0.5f)
+                : std::max(
+                      0.0f,
+                      std::sqrt(distance_to_inside[i]) - 0.5f);
+        const int x = static_cast<int>(
+            i % static_cast<std::size_t>(width));
+        const int y = static_cast<int>(
+            i / static_cast<std::size_t>(width));
+        bool touches_opposite_coverage = false;
+        for (int offset_y = -1;
+             offset_y <= 1 && !touches_opposite_coverage;
+             ++offset_y) {
+            for (int offset_x = -1;
+                 offset_x <= 1 && !touches_opposite_coverage;
+                 ++offset_x) {
+                if ((offset_x == 0 && offset_y == 0) ||
+                    x + offset_x < 0 ||
+                    x + offset_x >= width ||
+                    y + offset_y < 0 ||
+                    y + offset_y >= height) {
+                    continue;
+                }
+                const std::size_t neighbor =
+                    static_cast<std::size_t>(y + offset_y) *
+                        static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(x + offset_x);
+                touches_opposite_coverage =
+                    inside[neighbor] != inside[i];
+            }
+        }
+        // Coverage refines only the one-pixel contour. Applying 0.5-alpha
+        // throughout a translucent interior would incorrectly turn the
+        // entire object into an optical edge.
+        if (touches_opposite_coverage &&
+            alpha[i] > 0.001f &&
+            alpha[i] < 0.999f) {
+            distance =
+                inside[i]
+                    ? -std::min(0.5f, std::max(0.001f, alpha[i]))
+                    : std::min(
+                          0.5f,
+                          std::max(0.001f, 1.0f - alpha[i]));
+        }
+        (*signed_distance)[i] = distance;
+    }
+}
+
 inline Color mix(const Color& a, const Color& b, float amount) {
     return {
         mix(a.r, b.r, amount),
@@ -249,6 +503,20 @@ inline Color applySaturation(const Color& color, float saturation) {
         gray + (color.b - gray) * saturation,
         color.a
     };
+}
+
+inline Color applyTintAndSaturation(
+    const Color& base_color,
+    const Color& tint_color,
+    float tint_intensity,
+    float saturation) {
+    Color color = applySaturation(base_color, saturation);
+    if (tint_intensity > 0.0001f) {
+        color.r = mix(color.r, color.r * tint_color.r, clamp01(tint_intensity));
+        color.g = mix(color.g, color.g * tint_color.g, clamp01(tint_intensity));
+        color.b = mix(color.b, color.b * tint_color.b, clamp01(tint_intensity));
+    }
+    return color;
 }
 
 inline Color compositeGlassMatte(

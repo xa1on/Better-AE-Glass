@@ -100,7 +100,6 @@
         effect.property("Light Intensity").setValue(115);
         effect.property("Frost").setValue(12);
         effect.property("Dispersion").setValue(45);
-        effect.property("Splay").setValue(10);
         effect.property("Effect Scale").setValue(1.1);
         effect.property("Rim Scale").setValue(1.0);
 

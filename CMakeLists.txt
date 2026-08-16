@@ -9,12 +9,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(BETTER_GLASS_BUILD_PLUGIN
     "Build the native After Effects plug-in (requires the Adobe SDK)"
     ON)
+option(BETTER_GLASS_ENABLE_CUDA
+    "Build the feature-equivalent CUDA renderer on Windows"
+    OFF)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(BetterAEGlassCoreTests tests/BetterAEGlassCoreTests.cpp)
     target_include_directories(BetterAEGlassCoreTests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(MSVC)
+        target_compile_options(BetterAEGlassCoreTests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/openmp>)
+    endif()
     add_test(NAME BetterAEGlassCoreTests COMMAND BetterAEGlassCoreTests)
 endif()
 
@@ -35,15 +41,31 @@ if(NOT EXISTS "${AE_EXAMPLES}/Headers/AE_Effect.h")
     message(FATAL_ERROR "AE_Effect.h not found in ${AE_EXAMPLES}/Headers")
 endif()
 
-option(BETTER_GLASS_ENABLE_CUDA
-    "Unsupported legacy switch; the current renderer deliberately uses CPU parity"
-    OFF)
+if(BETTER_GLASS_ENABLE_CUDA AND NOT WIN32)
+    message(FATAL_ERROR "The CUDA renderer is currently supported on Windows only.")
+endif()
 
 if(BETTER_GLASS_ENABLE_CUDA)
-    message(FATAL_ERROR
-        "The legacy CUDA renderer is not feature-equivalent to the current "
-        "liquid-glass pipeline and has been disabled. Build the verified CPU "
-        "renderer without BETTER_GLASS_ENABLE_CUDA.")
+    enable_language(CUDA)
+    find_package(CUDAToolkit 13.3 REQUIRED)
+    if(BUILD_TESTING)
+        add_executable(BetterAEGlassCudaTests
+            tests/BetterAEGlassCudaTests.cpp
+            src/gpu/BetterAEGlassCuda.cu
+            src/gpu/BetterAEGlassGpuShared.h)
+        target_include_directories(BetterAEGlassCudaTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(BetterAEGlassCudaTests PRIVATE
+            CUDA::cudart_static)
+        set_target_properties(BetterAEGlassCudaTests PROPERTIES
+            CXX_STANDARD 17
+            CUDA_STANDARD 17
+            CUDA_STANDARD_REQUIRED ON
+            CUDA_ARCHITECTURES "86")
+        target_compile_options(BetterAEGlassCudaTests PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+        add_test(NAME BetterAEGlassCudaTests COMMAND BetterAEGlassCudaTests)
+    endif()
 endif()
 
 set(GLASS_SOURCES
@@ -53,6 +75,17 @@ set(GLASS_SOURCES
     "${AE_EXAMPLES}/Util/AEGP_SuiteHandler.cpp"
     "${AE_EXAMPLES}/Util/MissingSuiteError.cpp"
     "${AE_EXAMPLES}/Util/Smart_Utils.cpp")
+
+if(BETTER_GLASS_ENABLE_CUDA)
+    list(APPEND GLASS_SOURCES
+        src/gpu/BetterAEGlassGpu.cpp
+        src/gpu/BetterAEGlassGpu.h
+        src/gpu/BetterAEGlassGpuShared.h
+        src/gpu/BetterAEGlassCuda.cu)
+    set(PIPL_ENABLE_GPU 1)
+else()
+    set(PIPL_ENABLE_GPU 0)
+endif()
 
 if(WIN32)
     set(PIPL_RC "${CMAKE_CURRENT_BINARY_DIR}/generated/BetterAEGlassPiPL.rc")
@@ -64,7 +97,7 @@ if(WIN32)
             -SdkRoot "${AE_SDK_ROOT}"
             -InputFile "${CMAKE_CURRENT_SOURCE_DIR}/src/BetterAEGlassPiPL.r"
             -OutputFile "${PIPL_RC}"
-            -EnableGpu 0
+            -EnableGpu ${PIPL_ENABLE_GPU}
         DEPENDS
             src/BetterAEGlassPiPL.r
             cmake/CompilePiPL.ps1
@@ -84,6 +117,18 @@ target_include_directories(BetterAEGlass PRIVATE
 target_compile_definitions(BetterAEGlass PRIVATE
     PF_DEEP_COLOR_AWARE=1)
 
+if(BETTER_GLASS_ENABLE_CUDA)
+    target_compile_definitions(BetterAEGlass PRIVATE
+        BETTER_GLASS_ENABLE_CUDA=1)
+    target_link_libraries(BetterAEGlass PRIVATE CUDA::cudart_static)
+    set_target_properties(BetterAEGlass PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_ARCHITECTURES "75;86;89;90;100;120")
+    target_compile_options(BetterAEGlass PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+endif()
+
 if(MSVC)
     target_include_directories(BetterAEGlass PRIVATE
         "${AE_EXAMPLES}/Headers/Win")
@@ -92,7 +137,12 @@ if(MSVC)
         WIN32
         _WINDOWS
         NOMINMAX)
-    target_compile_options(BetterAEGlass PRIVATE /W4 /EHsc /permissive-)
+    target_compile_options(BetterAEGlass PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+        $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>
+        $<$<COMPILE_LANGUAGE:CXX>:/openmp>)
     set_target_properties(BetterAEGlass PROPERTIES
         PREFIX ""
         SUFFIX ".aex"
@@ -131,3 +181,4 @@ elseif(APPLE)
 else()
     message(FATAL_ERROR "Better AE Glass supports Windows/MSVC and macOS/Xcode.")
 endif()
+

@@ -4,14 +4,8 @@ Native After Effects SmartFX effect for an Apple-style liquid-glass material:
 nonlinear refraction, centered magnification, clean frost, chromatic dispersion,
 and directional edge light.
 
-> Development status: CPU renderer available; CUDA and Metal parity work is
-> planned. This is a development plug-in, not a signed production release.
-
-[Architecture](docs/ARCHITECTURE.md) ·
-[CUDA setup](docs/CUDA.md) ·
-[Contributing](CONTRIBUTING.md) ·
-[Changelog](CHANGELOG.md) ·
-[Third-party notices](THIRD_PARTY_NOTICES.md)
+> Development status: CPU and CUDA renderers are available. This is a
+> development plug-in, not a signed production release.
 
 ## Current capabilities
 
@@ -20,50 +14,28 @@ and directional edge light.
 - Multi-Frame Rendering-aware CPU SmartFX implementation. Render-time geometry
   uses thread-safe PF Path suites; AEGP project/stream inspection is excluded
   from the active render path.
-- CPU fallback is used for the current analytic edge renderer at every bit depth.
+- Exact rendered alpha drives the optical silhouette in the one-click carrier
+  workflow, so raster, vector, text, masks, and self-contained upstream effects
+  can shape the glass.
+- CUDA rendering is available for 32-bit float GPU frames on Windows, with
+  automatic CPU fallback for unsupported formats/frameworks.
 - Stable match name: `com.betterae.glass`.
-- CUDA/Metal capability is intentionally disabled until it matches the CPU
-  renderer.
 
 ## Using the effect
 
-### Masked-solid workflow
+1. Apply **Better AE Glass** to any adjustment layer or layer above your background footage.
+2. In the Effect Controls panel, select your target layer in the **Glass Shape Layer** dropdown (or leave it set to current layer / None to use the layer's own masks/bounds).
+3. Ensure the source menu next to the layer dropdown is set to **Effects & Masks** if your shape layer uses effects or vector masks.
+4. Adjust **Refraction**, **Depth**, **Light**, **Frost**, and **Dispersion** to achieve the desired liquid glass look.
 
-1. Create an untransformed, composition-size solid above the artwork
-   (default Position/Scale/Rotation and centered Anchor Point).
-2. Draw one or more ellipse or rounded-rectangle masks on the solid.
-3. For unclipped liquid merging between masks, set their Mask Mode to **None**.
-4. Apply **Effect > Better AE > Better AE Glass**.
-
-The layer's RGB/fill is ignored. Only its alpha defines the pane, so a white,
-colored, or textured shape produces the same transparent glass. The plug-in
-automatically enables the layer's Adjustment Layer switch, receives the complete
-lower composite from After Effects, and derives the optical edge field from the
-render-safe PF Path suites. Four-segment curved masks are treated as ellipses;
-other supported additive masks become Apple-like rounded superellipses, and
-multiple masks use Splay's smooth-min merging. Mask Mode **None** keeps the
-solid's full adjustment coverage while the analytic SDF limits the glass, which
-allows the merged bridge to appear. Add/Lighten/Accum masks are also read, but
-AE's own mask alpha can clip geometry outside their union. Arbitrary Bezier
-contours currently use their analytic bounds rather than exact curve normals.
-Moved, scaled, or rotated solids and shape/text layers are not supported by
-this mask-path renderer; precompose them into an untransformed comp-size solid
-before applying the effect.
-The plug-in does not create or retain helper layers, and there is no backdrop
-selector.
-
-### Automatic setup
-
-Select the untransformed masked solid and run:
-
-```text
-File > Scripts > Run Script File > scripts/CreateBetterAEGlass.jsx
-```
-
-The script is optional; it only applies the same effect to the selected layer.
+The source layer's RGB/fill is ignored. Only its alpha defines the pane, so a white, colored, or textured shape produces the same transparent glass.
 
 ## Controls
 
+- **Render Mode**: choose between **Auto** (prefers GPU acceleration, with transparent software fallback), **GPU (Hardware)**, or **CPU (Software)**.
+- **Glass Shape Layer**: select any shape, text, solid, footage, or precomposition layer to drive the liquid glass silhouette via its rendered alpha channel.
+  - **Enable Shape Layer**: toggle whether the shape layer alpha defines the glass. When unchecked or set to `None`, falls back to the current layer's own bounds or masks.
+  - **Invert Shape**: inverts the matte alpha, turning negative space into glass.
 - **Light**
   - **Light Angle**: rotates the directional glare lobe.
   - **Light Intensity**: jointly scales the reference Fresnel reflection and
@@ -73,26 +45,29 @@ The script is optional; it only applies the same effect to the selected layer.
 - **Depth**: changes the thickness of the curved refractive region.
 - **Dispersion**: separates red and blue sampling at the rim.
 - **Frost**: changes only the clean background blur radius; it is independent
-  of opacity, tint, and Effect Scale. The 0–100% control maps to a 0–60 px
-  Gaussian radius to keep the simplified AE control practical.
-- **Splay**: controls polynomial smooth merging between supported mask
-  descriptors, producing the blob transition. Its 0–100%
-  range maps to the reference merge-rate range of 0–0.3.
+  of opacity, tint, and Effect Scale. The normal 0–100% range maps to the
+  reference 0–200 px Gaussian radius. Larger typed values remain valid and
+  use the CPU renderer.
 - **Adjustments**
   - **Magnify**: magnifies around the exact center of the pane bounds.
   - **Effect Scale**: scales the optical thickness and distortion.
   - **Rim Scale**: scales the Fresnel/glare rim width.
 
+The displayed slider ranges cover the useful everyday range, but every numeric
+slider accepts typed values up to `1,000,000`; values are no longer rejected at
+the visible slider endpoint. Image-sized operations such as Frost stop
+allocating beyond the frame dimension because additional samples cannot
+resolve more source detail.
+
 The optical model follows the active shader pipeline in
 [liquid-glass-studio](https://github.com/iyinchao/liquid-glass-studio):
-render-safe effect mask paths feed superellipse/ellipse SDFs,
-multiple shapes use polynomial smooth-min blob merging, SDF gradients provide
-surface normals, Snell-style nonlinear refraction drives per-channel
-dispersion, Fresnel and angular glare use the reference fifth-power falloff,
-SDF normal magnitude and LCH color space, and the shape boundary receives the
-reference anti-aliasing blend. Frost uses a separately masked Gaussian
-backdrop. Magnify, Effect Scale and Rim Scale are AE-specific convenience
-controls rather than uniforms copied from the reference application.
+the carrier's rendered alpha and render-safe fallback mask paths feed SDFs,
+SDF gradients provide surface normals, Snell-style nonlinear refraction drives
+per-channel dispersion, Fresnel and angular glare use the reference fifth-power
+falloff, SDF normal magnitude and LCH color space, and the shape boundary
+receives the reference anti-aliasing blend. Frost uses a separately masked
+Gaussian backdrop. Magnify, Effect Scale and Rim Scale are AE-specific
+convenience controls rather than uniforms copied from the reference application.
 
 ## Windows build
 
@@ -126,8 +101,8 @@ Output is written to:
 dist\BetterAEGlass.aex
 ```
 
-Copy that file to an After Effects plug-in directory only when ready to install.
-The build scripts themselves do not write outside this repository.
+Copy the `.aex` to an After Effects plug-in directory only when ready to
+install. The build scripts themselves do not write outside this repository.
 
 ## Tests without the Adobe SDK
 
@@ -156,15 +131,12 @@ This generates a universal arm64/x86_64 CPU `.plugin` bundle under `dist`.
 
 ## GPU status
 
-The current renderer deliberately advertises no After Effects GPU capability.
-The older CUDA and Metal kernels in `src/gpu` implement a retired parameter set
-and do not match the current SDF, shape merging, Gaussian frost, Fresnel, glare,
-or anti-aliasing pipeline. Their build paths are disabled so After Effects
-cannot silently substitute a visually different renderer. The verified
-8/16/32-bpc CPU SmartFX path is used on every host. CUDA and Metal should only
-be re-enabled after they pass image-parity tests against this path. For the
-supported Windows toolkit and verification steps, see
-[docs/CUDA.md](docs/CUDA.md).
+The Windows CUDA build advertises After Effects GPU rendering for float GPU
+worlds. It implements the reference refraction, RGB dispersion, Fresnel, LCH
+glare, Gaussian frost, anti-aliasing, and alpha-derived geometry. Real kernels
+are exercised by the CUDA test on the development RTX 3090. Frost values above
+the reference 200-pixel GPU kernel range use the CPU path.
+Metal currently falls back to the CPU renderer.
 
 ## Source layout
 
@@ -172,18 +144,23 @@ supported Windows toolkit and verification steps, see
 src/BetterAEGlass.cpp              SmartFX lifecycle and CPU renderer
 src/BetterAEGlassCore.h            portable color/sampling primitives
 src/BetterAEGlassPiPL.r            After Effects PiPL metadata
-src/gpu/                           quarantined legacy GPU prototypes
-scripts/CreateBetterAEGlass.jsx    selected-shape/backdrop setup helper
+src/gpu/                           CUDA renderer and GPU host bridge
 tests/                             portable tests and static checks
-docs/                              architecture and GPU setup notes
 ```
 
 ## Performance notes
 
 Frost uses the reference implementation's normalized, separable Gaussian
 kernel with `sigma = radius / 3`. It blurs RGB without whitening, fading,
-blooming, or changing alpha. Large Frost, Refraction, and Effect Scale values
-expand the SmartFX input request and cost more memory bandwidth.
+blooming, or changing alpha. The matte and backdrop checkouts cover the
+complete frame because distance fields and
+centroid-based magnification are not tile-local. Large frames,
+Frost, Refraction, and Effect Scale therefore cost more memory
+and render time.
+
+Raster-alpha normals use a 3×3 Sobel SDF gradient with a 1.5-pixel footprint.
+This suppresses stair-step normal changes before refraction and dispersion
+amplify them, without blurring or expanding the alpha boundary itself.
 
 ## Licensing
 
