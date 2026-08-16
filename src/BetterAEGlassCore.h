@@ -465,18 +465,13 @@ inline void buildSignedDistance(
                     inside[neighbor] != inside[i];
             }
         }
-        // Coverage refines only the one-pixel contour. Applying 0.5-alpha
-        // throughout a translucent interior would incorrectly turn the
-        // entire object into an optical edge.
+        // Coverage refines the sub-pixel contour smoothly across [0, 1].
+        // At alpha=0.5, distance is 0.0 (exact zero-crossing); at alpha=1.0, distance is -0.5,
+        // which connects continuously with the interior Euclidean distance field.
         if (touches_opposite_coverage &&
             alpha[i] > 0.001f &&
             alpha[i] < 0.999f) {
-            distance =
-                inside[i]
-                    ? -std::min(0.5f, std::max(0.001f, alpha[i]))
-                    : std::min(
-                          0.5f,
-                          std::max(0.001f, 1.0f - alpha[i]));
+            distance = std::max(-0.5f, std::min(0.5f, 0.5f - alpha[i]));
         }
         (*signed_distance)[i] = distance;
     }

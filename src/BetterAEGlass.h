@@ -90,6 +90,7 @@ enum GlassParamIndex {
     GLASS_MAGNIFY,
     GLASS_EFFECT_SCALE,
     GLASS_RIM_SCALE,
+    GLASS_EDGE_SMOOTHING,
     GLASS_ADJUSTMENTS_END,
 
     GLASS_NUM_PARAMS
@@ -133,7 +134,8 @@ enum GlassDiskId {
     DISK_TINT_COLOR = 40,
     DISK_TINT_INTENSITY = 41,
     DISK_SATURATION = 42,
-    DISK_COLOR_END = 43
+    DISK_COLOR_END = 43,
+    DISK_EDGE_SMOOTHING = 44
 };
 
 struct GlassRenderParams {
@@ -143,6 +145,7 @@ struct GlassRenderParams {
     float magnify;
     float effect_scale;
     float rim_scale;
+    float edge_smoothing;
     float light_angle_radians;
     float light_intensity;
     float fresnel_range;

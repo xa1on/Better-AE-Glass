@@ -19,6 +19,7 @@ struct GlassGpuParams {
     float magnify;
     float effect_scale;
     float rim_scale;
+    float edge_smoothing;
     float light_angle_radians;
     float light_intensity;
     float fresnel_range;

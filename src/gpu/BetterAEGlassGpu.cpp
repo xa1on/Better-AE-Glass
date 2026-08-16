@@ -557,6 +557,8 @@ PF_Err GlassSmartRenderGPU(
             std::max(0.05f, render_params->effect_scale);
         gpu_params.rim_scale =
             std::max(0.05f, render_params->rim_scale);
+        gpu_params.edge_smoothing =
+            std::max(0.0f, render_params->edge_smoothing);
         gpu_params.light_angle_radians =
             render_params->light_angle_radians;
         gpu_params.light_intensity = render_params->light_intensity;

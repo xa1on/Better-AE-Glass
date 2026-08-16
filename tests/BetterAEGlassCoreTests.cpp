@@ -171,8 +171,28 @@ int main() {
         5,
         5,
         &translucent_sdf);
-    assert(closeEnough(translucent_sdf[6], -0.5f));
+    assert(closeEnough(translucent_sdf[6], -0.1f));
     assert(translucent_sdf[12] < -1.0f);
+
+    // Sub-pixel anti-aliased contour tests:
+    const std::vector<std::uint8_t> subpixel_inside{
+        0, 0, 0,
+        0, 1, 0,
+        0, 0, 0
+    };
+    const std::vector<float> subpixel_alpha{
+        0, 0, 0,
+        0, 0.75f, 0,
+        0, 0, 0
+    };
+    std::vector<float> subpixel_sdf;
+    better_glass::buildSignedDistance(
+        subpixel_inside,
+        subpixel_alpha,
+        3,
+        3,
+        &subpixel_sdf);
+    assert(closeEnough(subpixel_sdf[4], -0.25f));
 
     const int edt_width = 7;
     const int edt_height = 6;

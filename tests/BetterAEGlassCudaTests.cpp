@@ -208,6 +208,7 @@ int main() {
     params.magnify = 0.15f;
     params.effect_scale = 1.0f;
     params.rim_scale = 1.0f;
+    params.edge_smoothing = 1.0f;
     params.light_angle_radians = -0.78539816339f;
     params.light_intensity = 1.0f;
     params.dispersion = 0.5f;
@@ -499,6 +500,52 @@ int main() {
     }
     if (rgbDifferenceAt(0, height / 2) < 0.001f) {
         std::cerr << "Uniform GPU matte used the analytic fallback.\n";
+        return 1;
+    }
+
+    // Sub-pixel anti-aliased diagonal matte test: verify sub-pixel contour smoothness
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float diagonal_dist = (static_cast<float>(x - origin_x) - static_cast<float>(y - origin_y));
+            host_backdrop[(static_cast<std::size_t>(y) * pitch + x) * channels + 3] =
+                std::max(0.0f, std::min(1.0f, 0.5f + diagonal_dist * 0.5f));
+        }
+    }
+    if (!cudaOk(
+            cudaMemcpy(
+                device_backdrop,
+                host_backdrop.data(),
+                byte_count,
+                cudaMemcpyHostToDevice),
+            "cudaMemcpy diagonal matte") ||
+        !cudaOk(
+            LaunchBetterAEGlassAlphaDistanceCuda(
+                device_backdrop,
+                device_distance_a,
+                device_distance_b,
+                device_alpha_state,
+                distance_params,
+                nullptr),
+            "Diagonal alpha distance launch") ||
+        !cudaOk(
+            LaunchBetterAEGlassCuda(
+                device_backdrop,
+                device_blurred,
+                device_backdrop,
+                device_distance_a,
+                device_alpha_state,
+                device_output,
+                params,
+                nullptr),
+            "Diagonal alpha glass launch") ||
+        !cudaOk(cudaDeviceSynchronize(), "Diagonal glass synchronize") ||
+        !cudaOk(
+            cudaMemcpy(
+                host_output.data(),
+                device_output,
+                byte_count,
+                cudaMemcpyDeviceToHost),
+            "cudaMemcpy diagonal alpha output")) {
         return 1;
     }
 

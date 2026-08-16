@@ -718,7 +718,8 @@ void renderGlass(
             // raster alpha. Dispersion otherwise magnifies those changes into
             // long colored spikes. The 1.5 px footprint smooths normals only;
             // the signed-distance boundary and coverage remain exact.
-            constexpr float normal_step = 1.5f;
+            const float normal_step = 1.5f *
+                std::max(0.2f, (params.edge_smoothing > 0.001f ? params.edge_smoothing : 1.0f));
             const float left_top = scene_sdf(
                 static_cast<float>(x) - normal_step,
                 static_cast<float>(y) - normal_step);
@@ -1302,6 +1303,10 @@ PF_Err paramsSetup(PF_InData* in_data, PF_OutData* out_data) {
     PF_ADD_FLOAT_SLIDERX(
         "Rim Scale", 0.05, 1000000, 0.1, 4, 1,
         PF_Precision_HUNDREDTHS, 0, 0, DISK_RIM_SCALE);
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_FLOAT_SLIDERX(
+        "Edge Smoothing", 0, 1000000, 0, 200, 100,
+        PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, DISK_EDGE_SMOOTHING);
     AEFX_CLR_STRUCT(def);
     PF_END_TOPIC(DISK_ADJUSTMENTS_END);
 
@@ -2027,6 +2032,7 @@ PF_Err preRender(
     ERR(checkoutFloat(in_data, GLASS_MAGNIFY, &render_params->magnify));
     ERR(checkoutFloat(in_data, GLASS_EFFECT_SCALE, &render_params->effect_scale));
     ERR(checkoutFloat(in_data, GLASS_RIM_SCALE, &render_params->rim_scale));
+    ERR(checkoutFloat(in_data, GLASS_EDGE_SMOOTHING, &render_params->edge_smoothing));
     ERR(checkoutBoolean(
         in_data,
         GLASS_MATTE_ACTIVE,
@@ -2041,6 +2047,8 @@ PF_Err preRender(
     render_params->dispersion /= 100.0f;
     render_params->frost =
         std::max(0.0f, render_params->frost / 100.0f);
+    render_params->edge_smoothing =
+        std::max(0.0f, render_params->edge_smoothing / 100.0f);
     render_params->magnify =
         std::max(0.0f, render_params->magnify / 100.0f);
     render_params->light_intensity /= 100.0f;

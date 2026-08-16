@@ -304,61 +304,55 @@ __device__ float alphaSceneSdf(
         return analyticSceneSdf(p, global_x, global_y);
     }
 
-    const int local_x = clampInt(
-        static_cast<int>(floorf(global_x)) - p.alpha_origin_x,
-        0,
-        p.alpha_width - 1);
-    const int local_y = clampInt(
-        static_cast<int>(floorf(global_y)) - p.alpha_origin_y,
-        0,
-        p.alpha_height - 1);
-    const float* source =
-        alpha_input +
-        (local_y * p.alpha_pitch + local_x) * 4;
-    const float alpha = clamp01(source[3]);
-    bool touches_opposite_coverage = false;
-    const bool inside = alpha > 0.001f;
-    for (int offset_y = -1;
-         offset_y <= 1 && !touches_opposite_coverage;
-         ++offset_y) {
-        for (int offset_x = -1;
-             offset_x <= 1 && !touches_opposite_coverage;
-             ++offset_x) {
-            if ((offset_x == 0 && offset_y == 0) ||
-                local_x + offset_x < 0 ||
-                local_x + offset_x >= p.alpha_width ||
-                local_y + offset_y < 0 ||
-                local_y + offset_y >= p.alpha_height) {
-                continue;
+    const float lx = global_x - static_cast<float>(p.alpha_origin_x);
+    const float ly = global_y - static_cast<float>(p.alpha_origin_y);
+
+    const float safe_x = fmaxf(0.0f, fminf(static_cast<float>(p.alpha_width - 1), lx));
+    const float safe_y = fmaxf(0.0f, fminf(static_cast<float>(p.alpha_height - 1), ly));
+    const int x0 = static_cast<int>(floorf(safe_x));
+    const int y0 = static_cast<int>(floorf(safe_y));
+    const int x1 = clampInt(x0 + 1, 0, p.alpha_width - 1);
+    const int y1 = clampInt(y0 + 1, 0, p.alpha_height - 1);
+    const float tx = safe_x - static_cast<float>(x0);
+    const float ty = safe_y - static_cast<float>(y0);
+
+    const float* a_row0 = alpha_input + y0 * p.alpha_pitch * 4;
+    const float* a_row1 = alpha_input + y1 * p.alpha_pitch * 4;
+    const float a00_raw = clamp01(a_row0[x0 * 4 + 3]);
+    const float a10_raw = clamp01(a_row0[x1 * 4 + 3]);
+    const float a01_raw = clamp01(a_row1[x0 * 4 + 3]);
+    const float a11_raw = clamp01(a_row1[x1 * 4 + 3]);
+    const float a00 = p.invert_matte ? (1.0f - a00_raw) : a00_raw;
+    const float a10 = p.invert_matte ? (1.0f - a10_raw) : a10_raw;
+    const float a01 = p.invert_matte ? (1.0f - a01_raw) : a01_raw;
+    const float a11 = p.invert_matte ? (1.0f - a11_raw) : a11_raw;
+    const float alpha = mixValue(mixValue(a00, a10, tx), mixValue(a01, a11, tx), ty);
+    const bool inside = alpha >= 0.5f;
+
+    float best_dist_sq = FLT_MAX;
+    bool found_valid_seed = false;
+    const int sample_xs[4] = {x0, x1, x0, x1};
+    const int sample_ys[4] = {y0, y0, y1, y1};
+    for (int i = 0; i < 4; ++i) {
+        const float* field =
+            alpha_distance +
+            (sample_ys[i] * p.alpha_field_pitch + sample_xs[i]) * 4;
+        if (field[2] >= 0.5f) {
+            const float dx = lx - field[0];
+            const float dy = ly - field[1];
+            const float dist_sq = dx * dx + dy * dy;
+            if (dist_sq < best_dist_sq) {
+                best_dist_sq = dist_sq;
+                found_valid_seed = true;
             }
-            const float* neighbor =
-                alpha_input +
-                ((local_y + offset_y) * p.alpha_pitch +
-                 local_x + offset_x) *
-                    4;
-            touches_opposite_coverage =
-                (clamp01(neighbor[3]) > 0.001f) != inside;
         }
     }
-    if (touches_opposite_coverage &&
-        alpha > 0.001f &&
-        alpha < 0.999f) {
-        return inside
-                   ? -fminf(0.5f, fmaxf(0.001f, alpha))
-                   : fminf(0.5f, fmaxf(0.001f, 1.0f - alpha));
-    }
 
-    const float* field =
-        alpha_distance +
-        (local_y * p.alpha_field_pitch + local_x) * 4;
-    if (field[2] < 0.5f) {
+    if (!found_valid_seed) {
         return analyticSceneSdf(p, global_x, global_y);
     }
-    const float dx =
-        (global_x - static_cast<float>(p.alpha_origin_x)) - field[0];
-    const float dy =
-        (global_y - static_cast<float>(p.alpha_origin_y)) - field[1];
-    const float distance = sqrtf(dx * dx + dy * dy) + 0.5f;
+
+    const float distance = sqrtf(best_dist_sq);
     return inside ? -distance : distance;
 }
 
@@ -585,9 +579,47 @@ __global__ void seedAlphaDistanceKernel(
         boundary = (neighbor_alpha > 0.001f) != inside;
     }
 
+    float seed_x = static_cast<float>(x);
+    float seed_y = static_cast<float>(y);
+    if (boundary) {
+        const int left_x = clampInt(x - 1, 0, p.width - 1);
+        const int right_x = clampInt(x + 1, 0, p.width - 1);
+        const int top_y = clampInt(y - 1, 0, p.height - 1);
+        const int bottom_y = clampInt(y + 1, 0, p.height - 1);
+
+        const float a_left_raw =
+            clamp01(alpha_input[(y * p.alpha_pitch + left_x) * 4 + 3]);
+        const float a_right_raw =
+            clamp01(alpha_input[(y * p.alpha_pitch + right_x) * 4 + 3]);
+        const float a_top_raw =
+            clamp01(alpha_input[(top_y * p.alpha_pitch + x) * 4 + 3]);
+        const float a_bottom_raw =
+            clamp01(alpha_input[(bottom_y * p.alpha_pitch + x) * 4 + 3]);
+
+        const float a_left =
+            p.invert_matte ? (1.0f - a_left_raw) : a_left_raw;
+        const float a_right =
+            p.invert_matte ? (1.0f - a_right_raw) : a_right_raw;
+        const float a_top =
+            p.invert_matte ? (1.0f - a_top_raw) : a_top_raw;
+        const float a_bottom =
+            p.invert_matte ? (1.0f - a_bottom_raw) : a_bottom_raw;
+
+        const float grad_x = (a_right - a_left) * 0.5f;
+        const float grad_y = (a_bottom - a_top) * 0.5f;
+        const float grad_sq = grad_x * grad_x + grad_y * grad_y;
+        if (grad_sq > 1.0e-5f) {
+            const float factor = (0.5f - alpha) / grad_sq;
+            const float offset_x = fmaxf(-0.5f, fminf(0.5f, factor * grad_x));
+            const float offset_y = fmaxf(-0.5f, fminf(0.5f, factor * grad_y));
+            seed_x += offset_x;
+            seed_y += offset_y;
+        }
+    }
+
     float* destination = field + (y * p.field_pitch + x) * 4;
-    destination[0] = static_cast<float>(x);
-    destination[1] = static_cast<float>(y);
+    destination[0] = seed_x;
+    destination[1] = seed_y;
     destination[2] = boundary ? 1.0f : 0.0f;
     destination[3] = alpha;
 }
@@ -707,7 +739,8 @@ __global__ void glassKernel(
         fy);
     const float inside_distance = fmaxf(0.0f, -signed_distance);
 
-    constexpr float normal_step = 1.5f;
+    const float normal_step = 1.5f *
+        fmaxf(0.2f, (p.edge_smoothing > 0.001f ? p.edge_smoothing : 1.0f));
     const float left_top = alphaSceneSdf(
         alpha_input, alpha_distance, alpha_state, p,
         fx - normal_step, fy - normal_step);
