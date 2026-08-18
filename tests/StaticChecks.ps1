@@ -134,7 +134,7 @@ if ($activeImplementation -notmatch 'collectMaskShapeDescriptors' -or
 if ($activeImplementation -notmatch 'buildAlphaDistanceField' -or
     $activeImplementation -notmatch 'buildSignedDistance' -or
     $activeImplementation -notmatch 'PF_OutFlag2_REVEALS_ZERO_ALPHA' -or
-    $activeImplementation -notmatch 'value > 0\.001f' -or
+    $activeImplementation -notmatch 'value > 0\.0f' -or
     $core -notmatch 'distanceTransform1D') {
     throw "Arbitrary post-effect alpha geometry is incomplete."
 }
@@ -220,7 +220,6 @@ $requiredCudaParityFeatures = @(
     "alphaSceneSdf",
     "seedAlphaDistanceKernel",
     "jumpFloodKernel",
-    "effectiveShapeCenter",
     "liquidGlassEdgeFactor",
     "liquidGlassNormalResponse",
     "centeredMagnifyCoordinate",
@@ -236,9 +235,13 @@ foreach ($feature in $requiredCudaParityFeatures) {
         throw "CUDA parity feature is missing: $feature"
     }
 }
-if ($cuda -notmatch 'alpha > 0\.001f' -or
+if ($cuda -notmatch 'alpha > 0\.0f' -or
     $cuda -notmatch 'coverage_state != 3u' -or
-    $cuda -notmatch '\(\*alpha_state & 3u\) == 2u') {
+    $cuda -notmatch '\(\*alpha_state & 3u\) == 2u' -or
+    $cuda -notmatch 'effectiveAlphaAtLocal' -or
+    $cuda -notmatch 'invert_matte \? 1u : 2u' -or
+    $activeImplementation -notmatch 'value > 0\.0f' -or
+    $activeImplementation -notmatch 'buildSignedDistanceWithExterior') {
     throw "CUDA low-coverage or analytic fallback handling is incomplete."
 }
 if ($gpuHost -notmatch 'kBackdropCheckoutId = 1' -or
@@ -247,10 +250,21 @@ if ($gpuHost -notmatch 'kBackdropCheckoutId = 1' -or
     $gpuHost -notmatch 'distance_memory_a') {
     throw "CUDA SmartFX lifecycle or alpha distance geometry is incomplete."
 }
+if ($gpuHost -notmatch 'AllocateDeviceMemory' -or
+    $gpuHost -notmatch 'FreeDeviceMemory' -or
+    $gpuHost -match 'cudaMalloc\s*\(' -or
+    $gpuHost -match 'cudaSetDevice\s*\(') {
+    throw "CUDA scratch memory/context handling must follow the AE GPU suite contract."
+}
+if ($activeImplementation -notmatch 'scaledCanvasDimension' -or
+    $activeImplementation -notmatch 'requested_gpu_blur_radius' -or
+    $cuda -notmatch '0\.75f \* res_scale') {
+    throw "Preview-resolution scaling or oversized-frost GPU fallback is incomplete."
+}
 if ((Get-Content -Raw -LiteralPath (
         Join-Path $projectRoot "src\gpu\BetterAEGlassGpuShared.h")) -notmatch
-        'kGlassGpuMaxBlurRadius = 200') {
-    throw "CUDA frost radius does not match the reference 200-pixel range."
+        'kGlassGpuMaxBlurRadius = 512') {
+    throw "CUDA frost radius does not match the 512-pixel range."
 }
 
 Write-Host "Static checks passed."

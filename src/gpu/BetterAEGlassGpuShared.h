@@ -1,7 +1,7 @@
 #pragma once
 
 constexpr int kGlassGpuMaxShapes = 8;
-constexpr int kGlassGpuMaxBlurRadius = 200;
+constexpr int kGlassGpuMaxBlurRadius = 512;
 
 struct GlassGpuShapeDescriptor {
     int type;

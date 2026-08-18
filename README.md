@@ -13,7 +13,7 @@ Native After Effects SmartFX effect for an Apple-style liquid-glass material.
 
 ## Controls
 
-- **Render Mode**: choose between **Auto** (prefers GPU acceleration, with transparent software fallback), **GPU (Hardware)**, or **CPU (Software)**.
+- **Render Mode**: choose between **Auto** (prefers CUDA when the frame is within the GPU renderer's supported limits and otherwise uses CPU), **GPU (Hardware)**, or **CPU (Software)**. CUDA runtime failures are reported rather than retrying against GPU-owned buffers as if they were CPU memory.
 - **Glass Shape Layer**: select any shape, text, solid, footage, or precomposition layer to drive the liquid glass silhouette via its rendered alpha channel.
   - **Enable Shape Layer**: toggle whether the shape layer alpha defines the glass. When unchecked or set to `None`, falls back to the current layer's own bounds or masks.
   - **Invert Shape**: inverts the matte alpha, turning negative space into glass.

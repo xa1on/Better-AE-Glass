@@ -249,7 +249,129 @@ int main() {
     assert(tinted.r == 1.0f);
     assert(closeEnough(tinted.g, 0.0f));
 
+    // Resolution invariance checks cover both higher-resolution output and
+    // AE's quarter-resolution preview coordinates.
+    assert(better_glass::scaledCanvasDimension(1920, 1, 4) == 480);
+    assert(better_glass::scaledCanvasDimension(1080, 1, 4) == 270);
+    assert(better_glass::scaledCanvasDimension(1919, 1, 4) == 480);
+    assert(closeEnough(better_glass::renderResolutionScale(270.0f), 0.25f));
 
+    // 1. Fresnel / glare rim response invariance:
+    const float rim_1080 = better_glass::liquidGlassRimResponse(15.0f, 30.0f, 0.2f, 1080.0f);
+    const float rim_quarter = better_glass::liquidGlassRimResponse(3.75f, 7.5f, 0.2f, 270.0f);
+    const float rim_4k = better_glass::liquidGlassRimResponse(30.0f, 60.0f, 0.2f, 2160.0f);
+    assert(closeEnough(rim_1080, rim_quarter, 0.0001f));
+    assert(closeEnough(rim_1080, rim_4k, 0.0001f));
+
+    // 2. Refractive edge factor invariance:
+    const float edge_1080 = better_glass::liquidGlassEdgeFactor(25.0f, 50.0f, 1.4f);
+    const float edge_quarter = better_glass::liquidGlassEdgeFactor(6.25f, 12.5f, 1.4f);
+    const float edge_4k = better_glass::liquidGlassEdgeFactor(50.0f, 100.0f, 1.4f);
+    assert(closeEnough(edge_1080, edge_quarter, 0.0001f));
+    assert(closeEnough(edge_1080, edge_4k, 0.0001f));
+
+    // 3. Proportional refraction displacement invariance:
+    const float disp_1080 = edge_1080 * (0.05f * 1080.0f * 1.0f) * better_glass::liquidGlassNormalResponse(2.0f, 1080.0f);
+    const float disp_quarter = edge_quarter * (0.05f * 270.0f * 1.0f) * better_glass::liquidGlassNormalResponse(2.0f, 1080.0f);
+    const float disp_4k = edge_4k * (0.05f * 2160.0f * 1.0f) * better_glass::liquidGlassNormalResponse(2.0f, 1080.0f);
+    assert(closeEnough(disp_1080 / 1080.0f, disp_quarter / 270.0f, 0.0001f));
+    assert(closeEnough(disp_1080 / 1080.0f, disp_4k / 2160.0f, 0.0001f));
+
+    // 4. The final SDF blend band scales in preview pixels as well.
+    assert(closeEnough(
+        better_glass::liquidGlassAntialiasWidth(1080.0f) * 0.25f,
+        better_glass::liquidGlassAntialiasWidth(270.0f),
+        0.0001f));
+
+    // Every strictly positive alpha value, including one far below 0.001,
+    // remains inside the pane topology.
+    std::vector<std::uint8_t> low_coverage_inside(9, 0u);
+    std::vector<float> low_coverage_alpha(9, 0.0f);
+    low_coverage_inside[4] = 1u;
+    low_coverage_alpha[4] = 0.000001f;
+    std::vector<float> low_coverage_sdf;
+    better_glass::buildSignedDistance(
+        low_coverage_inside,
+        low_coverage_alpha,
+        3,
+        3,
+        &low_coverage_sdf);
+    assert(low_coverage_sdf[4] < 0.0f);
+    assert(low_coverage_sdf[0] > 0.0f);
+
+    // A tight text-like matte may touch the bottom of its AE checkout. Its
+    // implicit transparent exterior must terminate the glyph instead of
+    // extending the last row indefinitely.
+    const std::vector<std::uint8_t> cropped_inside{
+        0, 1, 0,
+        0, 1, 0,
+        0, 1, 0
+    };
+    const std::vector<float> cropped_alpha{
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f
+    };
+    std::vector<float> cropped_sdf;
+    int cropped_field_width = 0;
+    int cropped_field_height = 0;
+    better_glass::buildSignedDistanceWithExterior(
+        cropped_inside,
+        cropped_alpha,
+        3,
+        3,
+        false,
+        &cropped_sdf,
+        &cropped_field_width,
+        &cropped_field_height);
+    assert(cropped_field_width == 5);
+    assert(cropped_field_height == 5);
+    assert(better_glass::sampleExtendedSignedDistance(
+               cropped_sdf,
+               cropped_field_width,
+               cropped_field_height,
+               false,
+               2.0f,
+               3.0f) < 0.0f);
+    assert(better_glass::sampleExtendedSignedDistance(
+               cropped_sdf,
+               cropped_field_width,
+               cropped_field_height,
+               false,
+               2.0f,
+               12.0f) > 0.0f);
+
+    // Inverting the same crop also inverts its implicit transparent exterior:
+    // the glyph becomes a hole and the region beyond the crop remains inside.
+    std::vector<std::uint8_t> inverted_cropped_inside(cropped_inside.size());
+    std::vector<float> inverted_cropped_alpha(cropped_alpha.size());
+    for (std::size_t i = 0; i < cropped_inside.size(); ++i) {
+        inverted_cropped_inside[i] = cropped_inside[i] ? 0u : 1u;
+        inverted_cropped_alpha[i] = 1.0f - cropped_alpha[i];
+    }
+    better_glass::buildSignedDistanceWithExterior(
+        inverted_cropped_inside,
+        inverted_cropped_alpha,
+        3,
+        3,
+        true,
+        &cropped_sdf,
+        &cropped_field_width,
+        &cropped_field_height);
+    assert(better_glass::sampleExtendedSignedDistance(
+               cropped_sdf,
+               cropped_field_width,
+               cropped_field_height,
+               true,
+               2.0f,
+               3.0f) > 0.0f);
+    assert(better_glass::sampleExtendedSignedDistance(
+               cropped_sdf,
+               cropped_field_width,
+               cropped_field_height,
+               true,
+               2.0f,
+               12.0f) < 0.0f);
 
     return 0;
 }

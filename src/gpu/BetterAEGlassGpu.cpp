@@ -6,73 +6,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
-#include <map>
-#include <unordered_map>
-#include <vector>
+#include <cstddef>
+#include <limits>
 
 #if defined(BETTER_GLASS_ENABLE_CUDA)
 #include <cuda_runtime.h>
-
-class GpuScratchPool {
-public:
-    void* acquire(std::size_t bytes) {
-        if (bytes == 0) return nullptr;
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = pool_.lower_bound(bytes);
-        if (it != pool_.end() && !it->second.empty()) {
-            void* ptr = it->second.back();
-            it->second.pop_back();
-            return ptr;
-        }
-        void* ptr = nullptr;
-        if (cudaMalloc(&ptr, bytes) == cudaSuccess) {
-            allocated_[ptr] = bytes;
-            return ptr;
-        }
-        // Emergency memory pressure cleanup: flush pooled buffers and retry
-        for (auto& pair : pool_) {
-            for (void* p : pair.second) {
-                cudaFree(p);
-            }
-        }
-        pool_.clear();
-        if (cudaMalloc(&ptr, bytes) == cudaSuccess) {
-            allocated_[ptr] = bytes;
-            return ptr;
-        }
-        return nullptr;
-    }
-
-    void release(void* ptr) {
-        if (!ptr) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = allocated_.find(ptr);
-        if (it != allocated_.end()) {
-            pool_[it->second].push_back(ptr);
-        } else {
-            cudaFree(ptr);
-        }
-    }
-
-    void releaseAll() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& pair : pool_) {
-            for (void* ptr : pair.second) {
-                cudaFree(ptr);
-            }
-        }
-        pool_.clear();
-        allocated_.clear();
-    }
-
-private:
-    std::mutex mutex_;
-    std::map<std::size_t, std::vector<void*>> pool_;
-    std::unordered_map<void*, std::size_t> allocated_;
-};
-
-static GpuScratchPool g_gpu_scratch_pool;
 
 extern "C" cudaError_t LaunchBetterAEGlassGaussianCuda(
     const float* input,
@@ -107,6 +45,36 @@ constexpr A_long kBackdropCheckoutId = 1;
 constexpr A_long kMatteCheckoutId = 2;
 constexpr A_long kGpuBytesPerPixel = 16;
 
+bool checkedBufferBytes(
+    A_long width,
+    A_long height,
+    std::size_t bytes_per_pixel,
+    std::size_t* bytes) {
+    if (!bytes || width <= 0 || height <= 0) {
+        return false;
+    }
+    const std::size_t width_size = static_cast<std::size_t>(width);
+    const std::size_t height_size = static_cast<std::size_t>(height);
+    if (bytes_per_pixel == 0) {
+        return false;
+    }
+    if (width_size >
+        std::numeric_limits<std::size_t>::max() / height_size /
+            bytes_per_pixel) {
+        return false;
+    }
+    *bytes = width_size * height_size * bytes_per_pixel;
+    return true;
+}
+
+bool validGpuWorld(const PF_EffectWorld* world) {
+    return world &&
+           world->width > 0 &&
+           world->height > 0 &&
+           world->rowbytes >= world->width * kGpuBytesPerPixel &&
+           (world->rowbytes % kGpuBytesPerPixel) == 0;
+}
+
 void fillGaussianWeights(A_long radius, GlassGpuBlurParams* params) {
     radius = std::max<A_long>(
         0,
@@ -127,97 +95,6 @@ void fillGaussianWeights(A_long radius, GlassGpuBlurParams* params) {
     }
 }
 
-bool extractCpuWorldToHostBgra(
-    PF_EffectWorld* world,
-    PF_PixelFormat format,
-    std::vector<float>* host_bgra) {
-    if (!world || !world->data || world->width <= 0 || world->height <= 0) {
-        return false;
-    }
-    const A_long width = world->width;
-    const A_long height = world->height;
-    host_bgra->resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
-
-    #pragma omp parallel for schedule(static)
-    for (A_long y = 0; y < height; ++y) {
-        const auto* row = reinterpret_cast<const std::uint8_t*>(world->data) +
-                          static_cast<std::ptrdiff_t>(y) * world->rowbytes;
-        for (A_long x = 0; x < width; ++x) {
-            float alpha = 1.0f, r = 0.0f, g = 0.0f, b = 0.0f;
-            if (format == PF_PixelFormat_ARGB32) {
-                const auto& px = reinterpret_cast<const PF_Pixel8*>(row)[x];
-                alpha = px.alpha / 255.0f;
-                r = px.red / 255.0f;
-                g = px.green / 255.0f;
-                b = px.blue / 255.0f;
-            } else if (format == PF_PixelFormat_ARGB64) {
-                const auto& px = reinterpret_cast<const PF_Pixel16*>(row)[x];
-                alpha = px.alpha / 32768.0f;
-                r = px.red / 32768.0f;
-                g = px.green / 32768.0f;
-                b = px.blue / 32768.0f;
-            } else if (format == PF_PixelFormat_ARGB128) {
-                const auto& px = reinterpret_cast<const PF_PixelFloat*>(row)[x];
-                alpha = px.alpha;
-                r = px.red;
-                g = px.green;
-                b = px.blue;
-            }
-            const std::size_t index = (static_cast<std::size_t>(y) * width + x) * 4;
-            (*host_bgra)[index + 0] = b;
-            (*host_bgra)[index + 1] = g;
-            (*host_bgra)[index + 2] = r;
-            (*host_bgra)[index + 3] = alpha;
-        }
-    }
-    return true;
-}
-
-bool writeHostBgraToCpuWorld(
-    const std::vector<float>& host_bgra,
-    PF_PixelFormat format,
-    PF_EffectWorld* world) {
-    if (!world || !world->data || world->width <= 0 || world->height <= 0) {
-        return false;
-    }
-    const A_long width = world->width;
-    const A_long height = world->height;
-
-    #pragma omp parallel for schedule(static)
-    for (A_long y = 0; y < height; ++y) {
-        auto* row = reinterpret_cast<std::uint8_t*>(world->data) +
-                    static_cast<std::ptrdiff_t>(y) * world->rowbytes;
-        for (A_long x = 0; x < width; ++x) {
-            const std::size_t index = (static_cast<std::size_t>(y) * width + x) * 4;
-            const float b = host_bgra[index + 0];
-            const float g = host_bgra[index + 1];
-            const float r = host_bgra[index + 2];
-            const float a = host_bgra[index + 3];
-
-            if (format == PF_PixelFormat_ARGB32) {
-                auto& px = reinterpret_cast<PF_Pixel8*>(row)[x];
-                px.alpha = static_cast<std::uint8_t>(std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
-                px.red   = static_cast<std::uint8_t>(std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f));
-                px.green = static_cast<std::uint8_t>(std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
-                px.blue  = static_cast<std::uint8_t>(std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f));
-            } else if (format == PF_PixelFormat_ARGB64) {
-                auto& px = reinterpret_cast<PF_Pixel16*>(row)[x];
-                px.alpha = static_cast<std::uint16_t>(std::clamp(a * 32768.0f + 0.5f, 0.0f, 32768.0f));
-                px.red   = static_cast<std::uint16_t>(std::clamp(r * 32768.0f + 0.5f, 0.0f, 32768.0f));
-                px.green = static_cast<std::uint16_t>(std::clamp(g * 32768.0f + 0.5f, 0.0f, 32768.0f));
-                px.blue  = static_cast<std::uint16_t>(std::clamp(b * 32768.0f + 0.5f, 0.0f, 32768.0f));
-            } else if (format == PF_PixelFormat_ARGB128) {
-                auto& px = reinterpret_cast<PF_PixelFloat*>(row)[x];
-                px.alpha = a;
-                px.red   = r;
-                px.green = g;
-                px.blue  = b;
-            }
-        }
-    }
-    return true;
-}
-
 }  // namespace
 
 PF_Err GlassGPUDeviceSetup(
@@ -225,7 +102,10 @@ PF_Err GlassGPUDeviceSetup(
     PF_OutData* out_data,
     PF_GPUDeviceSetupExtra* extra) {
 #if defined(BETTER_GLASS_ENABLE_CUDA)
-    if (extra && extra->input && extra->input->what_gpu == PF_GPU_Framework_CUDA) {
+    if (!out_data || !extra || !extra->input) {
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
+    if (extra->input->what_gpu == PF_GPU_Framework_CUDA) {
         out_data->out_flags2 = PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
     }
 #else
@@ -239,32 +119,8 @@ PF_Err GlassGPUDeviceSetdown(
     PF_InData*,
     PF_OutData*,
     PF_GPUDeviceSetdownExtra*) {
-#if defined(BETTER_GLASS_ENABLE_CUDA)
-    g_gpu_scratch_pool.releaseAll();
-#endif
     return PF_Err_NONE;
 }
-
-#if defined(BETTER_GLASS_ENABLE_CUDA)
-static int selectBestCudaDevice() {
-    int device_count = 0;
-    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
-        return 0;
-    }
-    int best_device = 0;
-    std::size_t max_vram = 0;
-    for (int i = 0; i < device_count; ++i) {
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, i) == cudaSuccess) {
-            if (prop.totalGlobalMem > max_vram) {
-                max_vram = prop.totalGlobalMem;
-                best_device = i;
-            }
-        }
-    }
-    return best_device;
-}
-#endif
 
 PF_Err GlassSmartRenderGPU(
     PF_InData* in_data,
@@ -276,15 +132,16 @@ PF_Err GlassSmartRenderGPU(
     (void)extra;
     return PF_Err_UNRECOGNIZED_PARAM_TYPE;
 #else
+    if (!in_data || !out_data || !extra || !extra->input || !extra->cb) {
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
+    if (extra->input->what_gpu != PF_GPU_Framework_CUDA) {
+        return PF_Err_UNRECOGNIZED_PARAM_TYPE;
+    }
     const auto* render_params =
         static_cast<const GlassRenderParams*>(extra->input->pre_render_data);
     if (!render_params) {
         return PF_Err_INTERNAL_STRUCT_DAMAGED;
-    }
-    // Only run CUDA kernels when AE is actually in CUDA mode.
-    // DirectX/OpenGL GPU worlds contain non-CUDA pointers that would crash.
-    if (extra->input->what_gpu != PF_GPU_Framework_CUDA) {
-        return PF_Err_UNRECOGNIZED_PARAM_TYPE;
     }
 
     PF_Err err = PF_Err_NONE;
@@ -294,18 +151,37 @@ PF_Err GlassSmartRenderGPU(
     PF_EffectWorld* output_world = nullptr;
     bool backdrop_checked_out = false;
     bool matte_checked_out = false;
-    void* uploaded_backdrop_device = nullptr;
-    void* uploaded_matte_device = nullptr;
-    void* uploaded_output_device = nullptr;
-    std::vector<float> host_backdrop_bgra;
-    std::vector<float> host_matte_bgra;
-    std::vector<float> host_output_bgra;
 
-    ERR(extra->cb->checkout_layer_pixels(
+    // AE has already pushed the CUDA context for this device on this thread.
+    // Do not call cudaSetDevice here: AE device indices are not CUDA ordinals,
+    // and switching contexts makes checked-out GPU-world pointers invalid.
+    AEFX_SuiteScoper<PF_GPUDeviceSuite1> gpu_suite(
+        in_data,
+        kPFGPUDeviceSuite,
+        kPFGPUDeviceSuiteVersion1,
+        out_data);
+    AEFX_SuiteScoper<PF_WorldSuite2> world_suite(
+        in_data,
+        kPFWorldSuite,
+        kPFWorldSuiteVersion2,
+        out_data);
+
+    PF_GPUDeviceInfo device_info;
+    AEFX_CLR_STRUCT(device_info);
+    ERR(gpu_suite->GetDeviceInfo(
         in_data->effect_ref,
-        kBackdropCheckoutId,
-        &backdrop_world));
-    backdrop_checked_out = !err;
+        extra->input->device_index,
+        &device_info));
+    cudaStream_t cuda_stream =
+        static_cast<cudaStream_t>(device_info.command_queuePV);
+
+    if (!err) {
+        ERR(extra->cb->checkout_layer_pixels(
+            in_data->effect_ref,
+            kBackdropCheckoutId,
+            &backdrop_world));
+        backdrop_checked_out = !err;
+    }
     if (!err && render_params->use_alpha_matte) {
         ERR(extra->cb->checkout_layer_pixels(
             in_data->effect_ref,
@@ -317,168 +193,109 @@ PF_Err GlassSmartRenderGPU(
         ERR(extra->cb->checkout_output(in_data->effect_ref, &output_world));
     }
 
-    AEFX_SuiteScoper<PF_WorldSuite2> world_suite(
-        in_data,
-        kPFWorldSuite,
-        kPFWorldSuiteVersion2,
-        out_data);
     PF_PixelFormat backdrop_format = PF_PixelFormat_INVALID;
     PF_PixelFormat matte_format = PF_PixelFormat_INVALID;
     PF_PixelFormat output_format = PF_PixelFormat_INVALID;
     if (!err) {
         ERR(world_suite->PF_GetPixelFormat(backdrop_world, &backdrop_format));
-        if (render_params->use_alpha_matte && matte_world) {
+        if (render_params->use_alpha_matte) {
             ERR(world_suite->PF_GetPixelFormat(matte_world, &matte_format));
         }
         ERR(world_suite->PF_GetPixelFormat(output_world, &output_format));
     }
-
-    cudaStream_t cuda_stream = nullptr;
-    int target_device = -1;
-
-    if (!err && extra->input->what_gpu == PF_GPU_Framework_CUDA && extra->input->device_index != -1) {
-        target_device = static_cast<int>(extra->input->device_index);
-        AEFX_SuiteScoper<PF_GPUDeviceSuite1> gpu_suite(
-            in_data,
-            kPFGPUDeviceSuite,
-            kPFGPUDeviceSuiteVersion1,
-            out_data);
-        PF_GPUDeviceInfo device_info;
-        AEFX_CLR_STRUCT(device_info);
-        if (gpu_suite->GetDeviceInfo(
-                in_data->effect_ref,
-                extra->input->device_index,
-                &device_info) == PF_Err_NONE) {
-            cuda_stream = static_cast<cudaStream_t>(device_info.command_queuePV);
-        }
-    } else {
-        target_device = selectBestCudaDevice();
+    if (!err &&
+        (backdrop_format != PF_PixelFormat_GPU_BGRA128 ||
+         output_format != PF_PixelFormat_GPU_BGRA128 ||
+         (render_params->use_alpha_matte &&
+          matte_format != PF_PixelFormat_GPU_BGRA128))) {
+        err = PF_Err_UNRECOGNIZED_PARAM_TYPE;
     }
-    if (target_device >= 0) {
-        cudaSetDevice(target_device);
+    if (!err &&
+        (!validGpuWorld(backdrop_world) ||
+         !validGpuWorld(output_world) ||
+         (render_params->use_alpha_matte && !validGpuWorld(matte_world)))) {
+        err = PF_Err_BAD_CALLBACK_PARAM;
     }
 
     void* backdrop_memory = nullptr;
     void* matte_memory = nullptr;
     void* output_memory = nullptr;
     if (!err) {
-        // Backdrop upload logic
-        if (backdrop_format == PF_PixelFormat_GPU_BGRA128) {
-            AEFX_SuiteScoper<PF_GPUDeviceSuite1> gpu_suite(
-                in_data,
-                kPFGPUDeviceSuite,
-                kPFGPUDeviceSuiteVersion1,
-                out_data);
-            gpu_suite->GetGPUWorldData(
-                in_data->effect_ref,
-                backdrop_world,
-                &backdrop_memory);
+        ERR(gpu_suite->GetGPUWorldData(
+            in_data->effect_ref, backdrop_world, &backdrop_memory));
+        if (render_params->use_alpha_matte) {
+            ERR(gpu_suite->GetGPUWorldData(
+                in_data->effect_ref, matte_world, &matte_memory));
         }
-        if (!backdrop_memory && extractCpuWorldToHostBgra(backdrop_world, backdrop_format, &host_backdrop_bgra)) {
-            const std::size_t bytes = host_backdrop_bgra.size() * sizeof(float);
-            uploaded_backdrop_device = g_gpu_scratch_pool.acquire(bytes);
-            if (uploaded_backdrop_device) {
-                cudaMemcpyAsync(
-                    uploaded_backdrop_device,
-                    host_backdrop_bgra.data(),
-                    bytes,
-                    cudaMemcpyHostToDevice,
-                    cuda_stream);
-                backdrop_memory = uploaded_backdrop_device;
-            } else {
-                err = PF_Err_OUT_OF_MEMORY;
-            }
-        } else if (!backdrop_memory) {
-            err = PF_Err_BAD_CALLBACK_PARAM;
-        }
+        ERR(gpu_suite->GetGPUWorldData(
+            in_data->effect_ref, output_world, &output_memory));
+    }
+    if (!err &&
+        (!backdrop_memory || !output_memory ||
+         (render_params->use_alpha_matte && !matte_memory))) {
+        err = PF_Err_BAD_CALLBACK_PARAM;
+    }
 
-        // Matte upload logic
-        if (!err && render_params->use_alpha_matte && matte_world) {
-            if (matte_format == PF_PixelFormat_GPU_BGRA128) {
-                AEFX_SuiteScoper<PF_GPUDeviceSuite1> gpu_suite(
-                    in_data,
-                    kPFGPUDeviceSuite,
-                    kPFGPUDeviceSuiteVersion1,
-                    out_data);
-                gpu_suite->GetGPUWorldData(
-                    in_data->effect_ref,
-                    matte_world,
-                    &matte_memory);
-            }
-            if (!matte_memory && extractCpuWorldToHostBgra(matte_world, matte_format, &host_matte_bgra)) {
-                const std::size_t bytes = host_matte_bgra.size() * sizeof(float);
-                uploaded_matte_device = g_gpu_scratch_pool.acquire(bytes);
-                if (uploaded_matte_device) {
-                    cudaMemcpyAsync(
-                        uploaded_matte_device,
-                        host_matte_bgra.data(),
-                        bytes,
-                        cudaMemcpyHostToDevice,
-                        cuda_stream);
-                    matte_memory = uploaded_matte_device;
-                } else {
-                    err = PF_Err_OUT_OF_MEMORY;
-                }
-            } else if (!matte_memory) {
-                err = PF_Err_BAD_CALLBACK_PARAM;
-            }
-        }
-
-        // Output buffer allocation
-        if (!err) {
-            if (output_format == PF_PixelFormat_GPU_BGRA128) {
-                AEFX_SuiteScoper<PF_GPUDeviceSuite1> gpu_suite(
-                    in_data,
-                    kPFGPUDeviceSuite,
-                    kPFGPUDeviceSuiteVersion1,
-                    out_data);
-                gpu_suite->GetGPUWorldData(
-                    in_data->effect_ref,
-                    output_world,
-                    &output_memory);
-            }
-            if (!output_memory && output_world && output_world->width > 0 && output_world->height > 0) {
-                const std::size_t bytes = static_cast<std::size_t>(output_world->width) *
-                                          static_cast<std::size_t>(output_world->height) * 4 * sizeof(float);
-                uploaded_output_device = g_gpu_scratch_pool.acquire(bytes);
-                if (uploaded_output_device) {
-                    output_memory = uploaded_output_device;
-                } else {
-                    err = PF_Err_OUT_OF_MEMORY;
-                }
-            } else if (!output_memory) {
-                err = PF_Err_BAD_CALLBACK_PARAM;
-            }
-        }
+    const float resolution_scale = std::max(
+        0.001f,
+        static_cast<float>(render_params->canvas_height) / 1080.0f);
+    const A_long requested_blur_radius =
+        render_params->frost > 0.0f
+            ? std::max<A_long>(
+                  1,
+                  static_cast<A_long>(std::ceil(
+                      render_params->frost * 200.0f * resolution_scale)))
+            : 0;
+    // The parameter block has a fixed, launch-safe maximum. Pre-render avoids
+    // GPU dispatch above it; keep this guard for malformed/stale pre-render data.
+    if (!err && requested_blur_radius > kGlassGpuMaxBlurRadius) {
+        err = PF_Err_UNRECOGNIZED_PARAM_TYPE;
     }
 
     void* distance_memory_a = nullptr;
     void* distance_memory_b = nullptr;
     void* alpha_state_memory = nullptr;
-    if (!err && render_params->use_alpha_matte && matte_world && matte_world->width > 0 && matte_world->height > 0) {
-        const std::size_t distance_bytes = static_cast<std::size_t>(matte_world->width) *
-                                           static_cast<std::size_t>(matte_world->height) * 4 * sizeof(float);
-        const std::size_t state_bytes = 2 * sizeof(unsigned int);
+    void* horizontal_memory = nullptr;
+    void* blurred_memory = nullptr;
+    bool work_submitted = false;
 
-        distance_memory_a = g_gpu_scratch_pool.acquire(distance_bytes);
-        distance_memory_b = g_gpu_scratch_pool.acquire(distance_bytes);
-        alpha_state_memory = g_gpu_scratch_pool.acquire(state_bytes);
-        if (!distance_memory_a || !distance_memory_b || !alpha_state_memory) {
+    const auto allocate_device = [&](std::size_t bytes, void** memory) {
+        if (err || !memory || bytes == 0) {
+            return;
+        }
+        ERR(gpu_suite->AllocateDeviceMemory(
+            in_data->effect_ref,
+            extra->input->device_index,
+            bytes,
+            memory));
+        if (!err && !*memory) {
             err = PF_Err_OUT_OF_MEMORY;
+        }
+    };
+
+    if (!err && render_params->use_alpha_matte) {
+        std::size_t distance_bytes = 0;
+        if (!checkedBufferBytes(
+                matte_world->width,
+                matte_world->height,
+                2u * sizeof(float),
+                &distance_bytes)) {
+            err = PF_Err_OUT_OF_MEMORY;
+        } else {
+            allocate_device(distance_bytes, &distance_memory_a);
+            allocate_device(distance_bytes, &distance_memory_b);
+            allocate_device(sizeof(unsigned int), &alpha_state_memory);
         }
     }
 
-    if (!err && render_params->use_alpha_matte && matte_world && distance_memory_a && distance_memory_b && alpha_state_memory) {
+    if (!err && render_params->use_alpha_matte) {
         GlassGpuDistanceParams distance_params{};
         distance_params.width = matte_world->width;
         distance_params.height = matte_world->height;
         distance_params.alpha_pitch =
-            (matte_format == PF_PixelFormat_GPU_BGRA128)
-                ? (matte_world->rowbytes / kGpuBytesPerPixel)
-                : matte_world->width;
+            matte_world->rowbytes / kGpuBytesPerPixel;
         distance_params.field_pitch = matte_world->width;
-        distance_params.invert_matte =
-            render_params->invert_matte ? 1 : 0;
+        distance_params.invert_matte = render_params->invert_matte ? 1 : 0;
         const cudaError_t cuda_error =
             LaunchBetterAEGlassAlphaDistanceCuda(
                 static_cast<const float*>(matte_memory),
@@ -487,64 +304,54 @@ PF_Err GlassSmartRenderGPU(
                 static_cast<unsigned int*>(alpha_state_memory),
                 distance_params,
                 cuda_stream);
+        work_submitted = true;
         if (cuda_error != cudaSuccess) {
             err = PF_Err_INTERNAL_STRUCT_DAMAGED;
         }
     }
 
-    const A_long blur_radius =
-        render_params->frost > 0.0f
-            ? std::max<A_long>(
-                  1,
-                  std::min<A_long>(
-                      kGlassGpuMaxBlurRadius,
-                      static_cast<A_long>(std::ceil(
-                          render_params->frost *
-                          static_cast<float>(kGlassGpuMaxBlurRadius)))))
-            : 0;
     void* material_memory = backdrop_memory;
-    A_long material_pitch = (backdrop_format == PF_PixelFormat_GPU_BGRA128)
-                                ? backdrop_world->rowbytes
-                                : (backdrop_world->width * kGpuBytesPerPixel);
-
-    void* horizontal_memory = nullptr;
-    void* blurred_memory = nullptr;
-    if (!err && blur_radius > 0 && backdrop_world && backdrop_world->width > 0 && backdrop_world->height > 0) {
-        const std::size_t backdrop_bytes = static_cast<std::size_t>(backdrop_world->width) *
-                                            static_cast<std::size_t>(backdrop_world->height) * 4 * sizeof(float);
-        horizontal_memory = g_gpu_scratch_pool.acquire(backdrop_bytes);
-        blurred_memory = g_gpu_scratch_pool.acquire(backdrop_bytes);
-        if (horizontal_memory && blurred_memory) {
-            GlassGpuBlurParams horizontal_params{};
-            horizontal_params.width = backdrop_world->width;
-            horizontal_params.height = backdrop_world->height;
-            horizontal_params.input_pitch =
-                (backdrop_format == PF_PixelFormat_GPU_BGRA128)
-                    ? (backdrop_world->rowbytes / kGpuBytesPerPixel)
-                    : backdrop_world->width;
-            horizontal_params.output_pitch = backdrop_world->width;
-            fillGaussianWeights(blur_radius, &horizontal_params);
-
-            GlassGpuBlurParams vertical_params = horizontal_params;
-            vertical_params.input_pitch = backdrop_world->width;
-            vertical_params.output_pitch = backdrop_world->width;
-
-            const cudaError_t cuda_error =
-                LaunchBetterAEGlassGaussianCuda(
-                    static_cast<const float*>(backdrop_memory),
-                    static_cast<float*>(horizontal_memory),
-                    static_cast<float*>(blurred_memory),
-                    horizontal_params,
-                    vertical_params,
-                    cuda_stream);
-            if (cuda_error == cudaSuccess) {
-                material_memory = blurred_memory;
-                material_pitch = backdrop_world->width * kGpuBytesPerPixel;
-            } else {
-                err = PF_Err_INTERNAL_STRUCT_DAMAGED;
-            }
-        } else {
+    A_long material_pitch =
+        backdrop_world ? backdrop_world->rowbytes / kGpuBytesPerPixel : 0;
+    if (!err && requested_blur_radius > 0) {
+        std::size_t backdrop_bytes = 0;
+        if (!checkedBufferBytes(
+                backdrop_world->width,
+                backdrop_world->height,
+                4u * sizeof(float),
+                &backdrop_bytes)) {
             err = PF_Err_OUT_OF_MEMORY;
+        } else {
+            allocate_device(backdrop_bytes, &horizontal_memory);
+            allocate_device(backdrop_bytes, &blurred_memory);
+        }
+    }
+    if (!err && requested_blur_radius > 0) {
+        GlassGpuBlurParams horizontal_params{};
+        horizontal_params.width = backdrop_world->width;
+        horizontal_params.height = backdrop_world->height;
+        horizontal_params.input_pitch =
+            backdrop_world->rowbytes / kGpuBytesPerPixel;
+        horizontal_params.output_pitch = backdrop_world->width;
+        fillGaussianWeights(requested_blur_radius, &horizontal_params);
+
+        GlassGpuBlurParams vertical_params = horizontal_params;
+        vertical_params.input_pitch = backdrop_world->width;
+        vertical_params.output_pitch = backdrop_world->width;
+
+        const cudaError_t cuda_error = LaunchBetterAEGlassGaussianCuda(
+            static_cast<const float*>(backdrop_memory),
+            static_cast<float*>(horizontal_memory),
+            static_cast<float*>(blurred_memory),
+            horizontal_params,
+            vertical_params,
+            cuda_stream);
+        work_submitted = true;
+        if (cuda_error == cudaSuccess) {
+            material_memory = blurred_memory;
+            material_pitch = backdrop_world->width;
+        } else {
+            err = PF_Err_INTERNAL_STRUCT_DAMAGED;
         }
     }
 
@@ -555,12 +362,10 @@ PF_Err GlassSmartRenderGPU(
         gpu_params.magnify = render_params->magnify;
         gpu_params.effect_scale =
             std::max(0.05f, render_params->effect_scale);
-        gpu_params.rim_scale =
-            std::max(0.05f, render_params->rim_scale);
+        gpu_params.rim_scale = std::max(0.05f, render_params->rim_scale);
         gpu_params.edge_smoothing =
             std::max(0.0f, render_params->edge_smoothing);
-        gpu_params.light_angle_radians =
-            render_params->light_angle_radians;
+        gpu_params.light_angle_radians = render_params->light_angle_radians;
         gpu_params.light_intensity = render_params->light_intensity;
         gpu_params.fresnel_range = render_params->fresnel_range;
         gpu_params.fresnel_hardness = render_params->fresnel_hardness;
@@ -573,30 +378,22 @@ PF_Err GlassSmartRenderGPU(
         gpu_params.tint_b = render_params->tint_b;
         gpu_params.tint_intensity = render_params->tint_intensity;
         gpu_params.saturation = render_params->saturation;
-        gpu_params.use_alpha_matte =
-            render_params->use_alpha_matte ? 1 : 0;
-        gpu_params.invert_matte =
-            render_params->invert_matte ? 1 : 0;
+        gpu_params.use_alpha_matte = render_params->use_alpha_matte ? 1 : 0;
+        gpu_params.invert_matte = render_params->invert_matte ? 1 : 0;
         gpu_params.canvas_width = render_params->canvas_width;
         gpu_params.canvas_height = render_params->canvas_height;
 
         gpu_params.backdrop_width = backdrop_world->width;
         gpu_params.backdrop_height = backdrop_world->height;
         gpu_params.backdrop_pitch =
-            (backdrop_format == PF_PixelFormat_GPU_BGRA128)
-                ? (backdrop_world->rowbytes / kGpuBytesPerPixel)
-                : backdrop_world->width;
+            backdrop_world->rowbytes / kGpuBytesPerPixel;
         gpu_params.backdrop_origin_x = backdrop_world->origin_x;
         gpu_params.backdrop_origin_y = backdrop_world->origin_y;
-        gpu_params.material_pitch =
-            material_pitch / kGpuBytesPerPixel;
-        if (render_params->use_alpha_matte && matte_world) {
+        gpu_params.material_pitch = material_pitch;
+        if (render_params->use_alpha_matte) {
             gpu_params.alpha_width = matte_world->width;
             gpu_params.alpha_height = matte_world->height;
-            gpu_params.alpha_pitch =
-                (matte_format == PF_PixelFormat_GPU_BGRA128)
-                    ? (matte_world->rowbytes / kGpuBytesPerPixel)
-                    : matte_world->width;
+            gpu_params.alpha_pitch = matte_world->rowbytes / kGpuBytesPerPixel;
             gpu_params.alpha_origin_x = matte_world->origin_x;
             gpu_params.alpha_origin_y = matte_world->origin_y;
             gpu_params.alpha_field_pitch = matte_world->width;
@@ -604,8 +401,7 @@ PF_Err GlassSmartRenderGPU(
 
         gpu_params.output_width = output_world->width;
         gpu_params.output_height = output_world->height;
-        gpu_params.output_pitch =
-            uploaded_output_device ? output_world->width : (output_world->rowbytes / kGpuBytesPerPixel);
+        gpu_params.output_pitch = output_world->rowbytes / kGpuBytesPerPixel;
         gpu_params.output_origin_x = output_world->origin_x;
         gpu_params.output_origin_y = output_world->origin_y;
 
@@ -617,28 +413,24 @@ PF_Err GlassSmartRenderGPU(
             0.5f * static_cast<float>(
                 render_params->shape_rect.top +
                 render_params->shape_rect.bottom);
-        gpu_params.shape_half_width =
-            std::max(
-                1.0f,
-                0.5f * static_cast<float>(
-                    render_params->shape_rect.right -
-                    render_params->shape_rect.left));
-        gpu_params.shape_half_height =
-            std::max(
-                1.0f,
-                0.5f * static_cast<float>(
-                    render_params->shape_rect.bottom -
-                    render_params->shape_rect.top));
+        gpu_params.shape_half_width = std::max(
+            1.0f,
+            0.5f * static_cast<float>(
+                render_params->shape_rect.right -
+                render_params->shape_rect.left));
+        gpu_params.shape_half_height = std::max(
+            1.0f,
+            0.5f * static_cast<float>(
+                render_params->shape_rect.bottom -
+                render_params->shape_rect.top));
         gpu_params.shape_count = std::max(
             0,
             std::min(
                 static_cast<int>(render_params->shape_count),
                 kGlassGpuMaxShapes));
         for (int index = 0; index < gpu_params.shape_count; ++index) {
-            const GlassShapeDescriptor& source =
-                render_params->shapes[index];
-            GlassGpuShapeDescriptor& destination =
-                gpu_params.shapes[index];
+            const GlassShapeDescriptor& source = render_params->shapes[index];
+            GlassGpuShapeDescriptor& destination = gpu_params.shapes[index];
             destination.type = static_cast<int>(source.type);
             destination.center_x = source.center_x;
             destination.center_y = source.center_y;
@@ -657,58 +449,41 @@ PF_Err GlassSmartRenderGPU(
             static_cast<float*>(output_memory),
             gpu_params,
             cuda_stream);
+        work_submitted = true;
         if (cuda_error != cudaSuccess) {
             err = PF_Err_INTERNAL_STRUCT_DAMAGED;
-        } else if (uploaded_output_device) {
-            const std::size_t bytes = static_cast<std::size_t>(output_world->width) *
-                                      static_cast<std::size_t>(output_world->height) * 4 * sizeof(float);
-            host_output_bgra.resize(static_cast<std::size_t>(output_world->width) * output_world->height * 4);
-            if (cudaMemcpyAsync(
-                    host_output_bgra.data(),
-                    uploaded_output_device,
-                    bytes,
-                    cudaMemcpyDeviceToHost,
-                    cuda_stream) == cudaSuccess) {
-                cudaStreamSynchronize(cuda_stream);
-                writeHostBgraToCpuWorld(host_output_bgra, output_format, output_world);
-            } else {
-                err = PF_Err_INTERNAL_STRUCT_DAMAGED;
-            }
         }
     }
 
-    if (distance_memory_a) {
-        g_gpu_scratch_pool.release(distance_memory_a);
-        distance_memory_a = nullptr;
+    // Scratch buffers may only be returned to AE after every queued use has
+    // completed. Synchronization also turns asynchronous illegal accesses and
+    // launch failures into a controlled plug-in error instead of a later crash.
+    if (work_submitted) {
+        const cudaError_t sync_error = cudaStreamSynchronize(cuda_stream);
+        if (!err && sync_error != cudaSuccess) {
+            err = PF_Err_INTERNAL_STRUCT_DAMAGED;
+        }
     }
-    if (distance_memory_b) {
-        g_gpu_scratch_pool.release(distance_memory_b);
-        distance_memory_b = nullptr;
-    }
-    if (alpha_state_memory) {
-        g_gpu_scratch_pool.release(alpha_state_memory);
-        alpha_state_memory = nullptr;
-    }
-    if (horizontal_memory) {
-        g_gpu_scratch_pool.release(horizontal_memory);
-        horizontal_memory = nullptr;
-    }
-    if (blurred_memory) {
-        g_gpu_scratch_pool.release(blurred_memory);
-        blurred_memory = nullptr;
-    }
-    if (uploaded_backdrop_device) {
-        g_gpu_scratch_pool.release(uploaded_backdrop_device);
-        uploaded_backdrop_device = nullptr;
-    }
-    if (uploaded_matte_device) {
-        g_gpu_scratch_pool.release(uploaded_matte_device);
-        uploaded_matte_device = nullptr;
-    }
-    if (uploaded_output_device) {
-        g_gpu_scratch_pool.release(uploaded_output_device);
-        uploaded_output_device = nullptr;
-    }
+
+    const auto free_device = [&](void*& memory) {
+        if (!memory) {
+            return;
+        }
+        const PF_Err free_err = gpu_suite->FreeDeviceMemory(
+            in_data->effect_ref,
+            extra->input->device_index,
+            memory);
+        memory = nullptr;
+        if (!err && free_err) {
+            err = free_err;
+        }
+    };
+    free_device(distance_memory_a);
+    free_device(distance_memory_b);
+    free_device(alpha_state_memory);
+    free_device(horizontal_memory);
+    free_device(blurred_memory);
+
     if (matte_checked_out) {
         ERR2(extra->cb->checkin_layer_pixels(
             in_data->effect_ref,

@@ -3,6 +3,7 @@
 
 #if defined(BETTER_GLASS_ENABLE_CUDA)
 #include "gpu/BetterAEGlassGpu.h"
+#include "gpu/BetterAEGlassGpuShared.h"
 #endif
 
 #include <algorithm>
@@ -166,33 +167,15 @@ private:
 class SignedDistanceFieldView {
 public:
     float read(float global_x, float global_y) const {
-        if (pixels.empty() || width <= 0 || height <= 0) {
-            return 0.0f;
-        }
         const float local_x = global_x - static_cast<float>(origin_x);
         const float local_y = global_y - static_cast<float>(origin_y);
-        const int x0 = static_cast<int>(std::floor(local_x));
-        const int y0 = static_cast<int>(std::floor(local_y));
-        const float tx = local_x - static_cast<float>(x0);
-        const float ty = local_y - static_cast<float>(y0);
-        const auto sample = [this](int x, int y) {
-            const int clamped_x =
-                std::max(0, std::min(width - 1, x));
-            const int clamped_y =
-                std::max(0, std::min(height - 1, y));
-            return pixels[
-                static_cast<std::size_t>(clamped_y) *
-                    static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(clamped_x)];
-        };
-        const float top =
-            better_glass::mix(sample(x0, y0), sample(x0 + 1, y0), tx);
-        const float bottom =
-            better_glass::mix(
-                sample(x0, y0 + 1),
-                sample(x0 + 1, y0 + 1),
-                tx);
-        return better_glass::mix(top, bottom, ty);
+        return better_glass::sampleExtendedSignedDistance(
+            pixels,
+            width,
+            height,
+            exterior_inside,
+            local_x,
+            local_y);
     }
 
     std::vector<float> pixels;
@@ -200,6 +183,7 @@ public:
     A_long height{};
     A_long origin_x{};
     A_long origin_y{};
+    bool exterior_inside{};
     PF_LRect bounds{};
 };
 
@@ -222,8 +206,8 @@ AlphaGeometryKind buildAlphaDistanceField(
         static_cast<std::size_t>(height);
     std::vector<float> alpha(pixel_count);
     std::vector<std::uint8_t> inside(pixel_count);
-    bool has_inside = false;
-    bool has_outside = false;
+    const bool exterior_inside = invert;
+    bool has_inside = exterior_inside;
     PF_LRect bounds{
         source.globalX(width),
         source.globalY(height),
@@ -245,10 +229,9 @@ AlphaGeometryKind buildAlphaDistanceField(
             // actual matte opacity after the adjustment effect, so using a
             // 0.5 topology threshold would incorrectly discard valid
             // low-opacity shapes.
-            inside[index] = value > 0.001f ? 1u : 0u;
+            inside[index] = value > 0.0f ? 1u : 0u;
             has_inside = has_inside || inside[index] != 0;
-            has_outside = has_outside || inside[index] == 0;
-            if (value > 0.001f) {
+            if (value > 0.0f) {
                 bounds.left = std::min(bounds.left, source.globalX(x));
                 bounds.top = std::min(bounds.top, source.globalY(y));
                 bounds.right =
@@ -261,40 +244,23 @@ AlphaGeometryKind buildAlphaDistanceField(
     if (!has_inside) {
         return AlphaGeometryKind::Empty;
     }
-    if (!has_outside) {
-        field->pixels.resize(pixel_count);
-        for (A_long y = 0; y < height; ++y) {
-            for (A_long x = 0; x < width; ++x) {
-                field->pixels[
-                    static_cast<std::size_t>(y) * width + x] =
-                    -std::min(
-                        std::min(
-                            static_cast<float>(x) + 0.5f,
-                            static_cast<float>(width - x) - 0.5f),
-                        std::min(
-                            static_cast<float>(y) + 0.5f,
-                            static_cast<float>(height - y) - 0.5f));
-            }
-        }
-        field->width = width;
-        field->height = height;
-        field->origin_x = source.globalX(0);
-        field->origin_y = source.globalY(0);
-        field->bounds = bounds;
-        return AlphaGeometryKind::DistanceField;
-    }
-
-    better_glass::buildSignedDistance(
+    int field_width = 0;
+    int field_height = 0;
+    better_glass::buildSignedDistanceWithExterior(
         inside,
         alpha,
         width,
         height,
-        &field->pixels);
+        exterior_inside,
+        &field->pixels,
+        &field_width,
+        &field_height);
 
-    field->width = width;
-    field->height = height;
-    field->origin_x = source.globalX(0);
-    field->origin_y = source.globalY(0);
+    field->width = field_width;
+    field->height = field_height;
+    field->origin_x = source.globalX(0) - 1;
+    field->origin_y = source.globalY(0) - 1;
+    field->exterior_inside = exterior_inside;
     field->bounds = bounds;
     return AlphaGeometryKind::DistanceField;
 }
@@ -593,9 +559,11 @@ void renderGlass(
     PF_EffectWorld* output_world,
     const GlassRenderParams& params,
     const SignedDistanceFieldView* alpha_field) {
+    const float res_scale = better_glass::renderResolutionScale(
+        static_cast<float>(params.canvas_height));
     const float effect_scale = std::max(0.05f, params.effect_scale);
     const float thickness =
-        std::max(1.0f, params.depth * 50.0f * effect_scale);
+        std::max(0.01f, params.depth * 50.0f * effect_scale * res_scale);
     const float ior = better_glass::liquidGlassIor(params.refraction);
     const float refraction_scale =
         0.05f * std::max(1.0f, static_cast<float>(params.canvas_height)) *
@@ -607,7 +575,7 @@ void renderGlass(
     const float blue_ray_scale =
         better_glass::liquidGlassRayScale(params.dispersion, 0.02f);
     const float rim_range =
-        std::max(0.5f, 30.0f * params.rim_scale * effect_scale);
+        std::max(0.5f, 30.0f * res_scale * params.rim_scale * effect_scale);
     const auto material_reader =
         [&material_backdrop](int sample_x, int sample_y) {
             return material_backdrop.read(sample_x, sample_y);
@@ -718,7 +686,7 @@ void renderGlass(
             // raster alpha. Dispersion otherwise magnifies those changes into
             // long colored spikes. The 1.5 px footprint smooths normals only;
             // the signed-distance boundary and coverage remain exact.
-            const float normal_step = 1.5f *
+            const float normal_step = 1.5f * res_scale *
                 std::max(0.2f, (params.edge_smoothing > 0.001f ? params.edge_smoothing : 1.0f));
             const float left_top = scene_sdf(
                 static_cast<float>(x) - normal_step,
@@ -757,7 +725,7 @@ void renderGlass(
             const float normal_response =
                 better_glass::liquidGlassNormalResponse(
                     normal_length,
-                    static_cast<float>(params.canvas_height));
+                    1080.0f);
             if (normal_length > 0.00001f) {
                 nx /= normal_length;
                 ny /= normal_length;
@@ -807,8 +775,17 @@ void renderGlass(
             const float rim_response =
                 better_glass::liquidGlassRimResponse(
                     inside_distance,
-                    params.fresnel_range > 0.001f ? params.fresnel_range : rim_range,
-                    params.fresnel_hardness);
+                    params.fresnel_range > 0.001f ? (params.fresnel_range * res_scale) : rim_range,
+                    params.fresnel_hardness,
+                    static_cast<float>(params.canvas_height));
+            const float glare_response =
+                better_glass::liquidGlassRimResponse(
+                    inside_distance,
+                    params.glare_range > 0.001f
+                        ? params.glare_range * res_scale
+                        : rim_range,
+                    params.fresnel_hardness,
+                    static_cast<float>(params.canvas_height));
             const Color neutral_reflection{
                 1.0f, 1.0f, 1.0f, glass.a
             };
@@ -856,9 +833,9 @@ void renderGlass(
                 Color glare_lch =
                     better_glass::srgbToLch(refracted_glass);
                 glare_lch.r +=
-                    150.0f * glare_angle_factor * rim_response;
+                    150.0f * glare_angle_factor * glare_response;
                 glare_lch.g +=
-                    30.0f * glare_angle_factor * rim_response;
+                    30.0f * glare_angle_factor * glare_response;
                 glare_lch.r =
                     std::max(0.0f, std::min(120.0f, glare_lch.r));
                 const Color glare_color =
@@ -867,7 +844,7 @@ void renderGlass(
                     glass,
                     glare_color,
                     glare_angle_factor *
-                        rim_response *
+                        glare_response *
                         normal_response);
             }
 
@@ -875,10 +852,8 @@ void renderGlass(
             // The GLSL final pass blends the treated result back to the sharp
             // background across a +/-0.001-resolution SDF band.
             const float antialias_width =
-                std::max(
-                    0.75f,
-                    0.001f *
-                        static_cast<float>(params.canvas_height));
+                better_glass::liquidGlassAntialiasWidth(
+                    static_cast<float>(params.canvas_height));
             glass = mix_color(
                 glass,
                 clear_backdrop,
@@ -935,7 +910,6 @@ PF_Err globalSetup(PF_InData* in_data, PF_OutData* out_data) {
         PF_OutFlag2_SUPPORTS_THREADED_RENDERING
 #if defined(BETTER_GLASS_ENABLE_CUDA)
         | PF_OutFlag2_SUPPORTS_GPU_RENDER_F32
-        | PF_OutFlag2_SUPPORTS_DIRECTX_RENDERING
 #endif
         ;
     PF_Handle global_handle =
@@ -1874,6 +1848,16 @@ void collectMaskShapeDescriptors(
                  mode == PF_MaskMode_ACCUM);
 
             if (usable) {
+                const double downsample_x =
+                    (in_data->downsample_x.den != 0)
+                        ? (static_cast<double>(in_data->downsample_x.num) /
+                           static_cast<double>(in_data->downsample_x.den))
+                        : 1.0;
+                const double downsample_y =
+                    (in_data->downsample_y.den != 0)
+                        ? (static_cast<double>(in_data->downsample_y.num) /
+                           static_cast<double>(in_data->downsample_y.den))
+                        : 1.0;
                 bool have_bounds = false;
                 double left = 0.0;
                 double top = 0.0;
@@ -1910,25 +1894,25 @@ void collectMaskShapeDescriptors(
                         break;
                     }
                     include_point(
-                        vertex.x,
-                        vertex.y,
+                        vertex.x * downsample_x,
+                        vertex.y * downsample_y,
                         &left, &top, &right, &bottom,
                         &have_bounds);
                     include_point(
-                        vertex.x + vertex.tan_in_x,
-                        vertex.y + vertex.tan_in_y,
+                        (vertex.x + vertex.tan_in_x) * downsample_x,
+                        (vertex.y + vertex.tan_in_y) * downsample_y,
                         &left, &top, &right, &bottom,
                         &have_bounds);
                     include_point(
-                        vertex.x + vertex.tan_out_x,
-                        vertex.y + vertex.tan_out_y,
+                        (vertex.x + vertex.tan_out_x) * downsample_x,
+                        (vertex.y + vertex.tan_out_y) * downsample_y,
                         &left, &top, &right, &bottom,
                         &have_bounds);
                     tangent_energy +=
-                        std::abs(vertex.tan_in_x) +
-                        std::abs(vertex.tan_in_y) +
-                        std::abs(vertex.tan_out_x) +
-                        std::abs(vertex.tan_out_y);
+                        std::abs(vertex.tan_in_x * downsample_x) +
+                        std::abs(vertex.tan_in_y * downsample_y) +
+                        std::abs(vertex.tan_out_x * downsample_x) +
+                        std::abs(vertex.tan_out_y * downsample_y);
                 }
 
                 if (have_bounds && right > left && bottom > top) {
@@ -2059,8 +2043,16 @@ PF_Err preRender(
     render_params->backlight_glare /= 100.0f;
     render_params->tint_intensity /= 100.0f;
     render_params->saturation /= 100.0f;
-    render_params->canvas_width = std::max<A_long>(1, in_data->width);
-    render_params->canvas_height = std::max<A_long>(1, in_data->height);
+    render_params->canvas_width =
+        better_glass::scaledCanvasDimension(
+            in_data->width,
+            in_data->downsample_x.num,
+            in_data->downsample_x.den);
+    render_params->canvas_height =
+        better_glass::scaledCanvasDimension(
+            in_data->height,
+            in_data->downsample_y.num,
+            in_data->downsample_y.den);
     render_params->shape_rect = {
         in_data->extent_hint.left,
         in_data->extent_hint.top,
@@ -2076,6 +2068,8 @@ PF_Err preRender(
     }
     collectMaskShapeDescriptors(in_data, render_params);
 
+    const float res_scale = better_glass::renderResolutionScale(
+        static_cast<float>(render_params->canvas_height));
     const float effect_scale = std::max(0.05f, render_params->effect_scale);
     const float ior =
         better_glass::liquidGlassIor(render_params->refraction);
@@ -2095,7 +2089,7 @@ PF_Err preRender(
     const float max_normal_response =
         better_glass::liquidGlassNormalResponse(
             std::sqrt(8.0f),
-            static_cast<float>(render_params->canvas_height));
+            1080.0f);
     const float max_refraction =
         max_edge_factor *
         0.05f * static_cast<float>(render_params->canvas_height) *
@@ -2113,11 +2107,35 @@ PF_Err preRender(
                   std::min<A_long>(
                       maximum_useful_blur_radius,
                       static_cast<A_long>(std::ceil(
-                          render_params->frost * 200.0f))))
+                          render_params->frost * 200.0f * res_scale))))
             : 0;
-    const float required_radius =
+    const float thickness_radius =
+        std::max(
+            0.0f,
+            render_params->depth * 50.0f * effect_scale * res_scale);
+    const float default_rim_radius =
+        30.0f * render_params->rim_scale * effect_scale * res_scale;
+    const float rim_radius = std::max(
+        default_rim_radius,
+        std::max(
+            render_params->fresnel_range * res_scale,
+            render_params->glare_range * res_scale));
+    const float normal_radius =
+        1.5f * res_scale *
+        std::max(
+            0.2f,
+            render_params->edge_smoothing > 0.001f
+                ? render_params->edge_smoothing
+                : 1.0f);
+    const float sampling_radius =
         3.0f + max_refraction +
         static_cast<float>(blur_target_radius);
+    // The matte SDF needs its own geometry halo even when refraction is zero.
+    // Otherwise a tile wholly inside a large pane is misclassified as a
+    // uniform rectangle and its checkout edge becomes a visible false rim.
+    const float required_radius = std::max(
+        sampling_radius,
+        normal_radius + std::max(thickness_radius, rim_radius));
     const float maximum_useful_expansion =
         static_cast<float>(
             std::max(
@@ -2231,7 +2249,15 @@ PF_Err preRender(
     extra->output->delete_pre_render_data_func = disposePreRenderData;
 
 #if defined(BETTER_GLASS_ENABLE_CUDA)
-    if (render_params->render_mode != GLASS_RENDER_MODE_CPU) {
+    const A_long requested_gpu_blur_radius =
+        render_params->frost > 0.0f
+            ? std::max<A_long>(
+                  1,
+                  static_cast<A_long>(std::ceil(
+                      render_params->frost * 200.0f * res_scale)))
+            : 0;
+    if (render_params->render_mode != GLASS_RENDER_MODE_CPU &&
+        requested_gpu_blur_radius <= kGlassGpuMaxBlurRadius) {
         extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
     }
 #endif
@@ -2291,9 +2317,10 @@ PF_Err renderTyped(
         const bool has_alpha_geometry =
             alpha_geometry == AlphaGeometryKind::DistanceField;
         if (has_alpha_geometry) {
-            effective_params.shape_rect = alpha_field.bounds;
             effective_params.shape_count = 0;
         }
+        const float res_scale = better_glass::renderResolutionScale(
+            static_cast<float>(params.canvas_height));
         const A_long maximum_useful_blur_radius =
             std::max(params.canvas_width, params.canvas_height);
         const A_long blur_radius =
@@ -2303,7 +2330,7 @@ PF_Err renderTyped(
                       std::min<A_long>(
                           maximum_useful_blur_radius,
                           static_cast<A_long>(std::ceil(
-                              params.frost * 200.0f))))
+                              params.frost * 200.0f * res_scale))))
                 : 0;
         if (blur_radius > 0) {
             std::vector<Color> blurred_pixels;
@@ -2503,7 +2530,7 @@ PF_LRect alphaBounds(
         const A_long y = source.globalY(local_y);
         for (A_long local_x = 0; local_x < source_world->width; ++local_x) {
             const A_long x = source.globalX(local_x);
-            if (source.read(x, y).a > 0.001f) {
+            if (source.read(x, y).a > 0.0f) {
                 bounds.left = std::min(bounds.left, x);
                 bounds.top = std::min(bounds.top, y);
                 bounds.right = std::max(bounds.right, x + 1);
@@ -2533,15 +2560,6 @@ PF_Err smartRender(
     if (!render_params) {
         return PF_Err_INTERNAL_STRUCT_DAMAGED;
     }
-
-#if defined(BETTER_GLASS_ENABLE_CUDA)
-    if (render_params->render_mode != GLASS_RENDER_MODE_CPU) {
-        PF_Err gpu_err = GlassSmartRenderGPU(in_data, out_data, extra);
-        if (gpu_err == PF_Err_NONE) {
-            return PF_Err_NONE;
-        }
-    }
-#endif
 
     ERR(extra->cb->checkout_layer_pixels(
         in_data->effect_ref, kBackdropCheckoutId, &backdrop_world));
@@ -2690,10 +2708,6 @@ PF_Err EffectMain(
                             static_cast<int>(err));
                         out_data->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
                     }
-                    err = smartRender(
-                        in_data,
-                        out_data,
-                        static_cast<PF_SmartRenderExtra*>(extra));
                 }
                 break;
 #endif

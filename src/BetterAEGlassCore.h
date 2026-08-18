@@ -104,6 +104,32 @@ inline float smoothstep(float edge0, float edge1, float value) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+inline float renderResolutionScale(float canvas_height) {
+    return std::max(0.001f, canvas_height / 1080.0f);
+}
+
+inline int scaledCanvasDimension(
+    int full_resolution_dimension,
+    int scale_numerator,
+    int scale_denominator) {
+    if (full_resolution_dimension <= 0) {
+        return 1;
+    }
+    if (scale_numerator <= 0 || scale_denominator <= 0) {
+        return full_resolution_dimension;
+    }
+    const double scaled =
+        static_cast<double>(full_resolution_dimension) *
+        static_cast<double>(scale_numerator) /
+        static_cast<double>(scale_denominator);
+    return std::max(1, static_cast<int>(std::ceil(scaled)));
+}
+
+inline float liquidGlassAntialiasWidth(float canvas_height) {
+    const float scale = renderResolutionScale(canvas_height);
+    return std::max(0.75f * scale, 0.001f * canvas_height);
+}
+
 inline float liquidGlassIor(float refraction) {
     // liquid-glass-studio defaults to 1.4. The AE control defaults to 70%,
     // so this mapping preserves the same optical baseline.
@@ -139,12 +165,14 @@ inline float liquidGlassRayScale(float dispersion, float channel_offset) {
 inline float liquidGlassRimResponse(
     float inside_distance,
     float range_pixels,
-    float hardness = 0.2f) {
+    float hardness = 0.2f,
+    float canvas_height = 1080.0f) {
     const float safe_range = std::max(0.5f, range_pixels);
+    const float ref_scale = std::max(1.0f, canvas_height) / 1080.0f;
     const float response = clamp01(
         1.0f -
-        std::max(0.0f, inside_distance) / 1500.0f *
-            std::pow(500.0f / safe_range, 2.0f) +
+        std::max(0.0f, inside_distance) / (1500.0f * ref_scale) *
+            std::pow((500.0f * ref_scale) / safe_range, 2.0f) +
         hardness);
     return std::pow(response, 5.0f);
 }
@@ -465,16 +493,103 @@ inline void buildSignedDistance(
                     inside[neighbor] != inside[i];
             }
         }
-        // Coverage refines the sub-pixel contour smoothly across [0, 1].
-        // At alpha=0.5, distance is 0.0 (exact zero-crossing); at alpha=1.0, distance is -0.5,
-        // which connects continuously with the interior Euclidean distance field.
+        // Every strictly positive coverage value belongs to the pane. Refine
+        // covered boundary pixels over the inside half-pixel without moving
+        // even extremely low-opacity shapes outside.
         if (touches_opposite_coverage &&
-            alpha[i] > 0.001f &&
+            alpha[i] > 0.0f &&
             alpha[i] < 0.999f) {
-            distance = std::max(-0.5f, std::min(0.5f, 0.5f - alpha[i]));
+            distance = -0.5f * alpha[i];
         }
         (*signed_distance)[i] = distance;
     }
+}
+
+// AE is allowed to return a tightly cropped effect world for sparse sources
+// such as text. Pixels beyond that world are transparent source pixels, not
+// repetitions of its outermost row or column. Add one explicit exterior ring
+// before constructing the SDF so contours that touch a crop edge still have a
+// boundary. For an inverted matte the same transparent source exterior is,
+// correctly, inside the effective matte.
+inline void buildSignedDistanceWithExterior(
+    const std::vector<std::uint8_t>& inside,
+    const std::vector<float>& alpha,
+    int width,
+    int height,
+    bool exterior_inside,
+    std::vector<float>* signed_distance,
+    int* field_width,
+    int* field_height) {
+    const int padded_width = width + 2;
+    const int padded_height = height + 2;
+    const std::size_t padded_count =
+        static_cast<std::size_t>(padded_width) *
+        static_cast<std::size_t>(padded_height);
+    std::vector<std::uint8_t> padded_inside(
+        padded_count,
+        exterior_inside ? 1u : 0u);
+    std::vector<float> padded_alpha(
+        padded_count,
+        exterior_inside ? 1.0f : 0.0f);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t source_index =
+                static_cast<std::size_t>(y) * width + x;
+            const std::size_t destination_index =
+                static_cast<std::size_t>(y + 1) * padded_width + x + 1;
+            padded_inside[destination_index] = inside[source_index];
+            padded_alpha[destination_index] = alpha[source_index];
+        }
+    }
+    buildSignedDistance(
+        padded_inside,
+        padded_alpha,
+        padded_width,
+        padded_height,
+        signed_distance);
+    *field_width = padded_width;
+    *field_height = padded_height;
+}
+
+// Extend an SDF beyond its finite storage without extending the stored edge
+// pixels themselves. The sign is dictated by the implicit source exterior;
+// the magnitude continues to grow away from the nearest stored sample. This
+// prevents a cropped glyph baseline from becoming an infinite vertical pane.
+inline float sampleExtendedSignedDistance(
+    const std::vector<float>& pixels,
+    int width,
+    int height,
+    bool exterior_inside,
+    float x,
+    float y) {
+    if (pixels.empty() || width <= 0 || height <= 0) {
+        return exterior_inside ? -1.0e10f : 1.0e10f;
+    }
+    const float clamped_x =
+        std::max(0.0f, std::min(static_cast<float>(width - 1), x));
+    const float clamped_y =
+        std::max(0.0f, std::min(static_cast<float>(height - 1), y));
+    const int x0 = static_cast<int>(std::floor(clamped_x));
+    const int y0 = static_cast<int>(std::floor(clamped_y));
+    const int x1 = std::min(width - 1, x0 + 1);
+    const int y1 = std::min(height - 1, y0 + 1);
+    const float tx = clamped_x - static_cast<float>(x0);
+    const float ty = clamped_y - static_cast<float>(y0);
+    const auto sample = [&](int sample_x, int sample_y) {
+        return pixels[
+            static_cast<std::size_t>(sample_y) * width + sample_x];
+    };
+    const float top = mix(sample(x0, y0), sample(x1, y0), tx);
+    const float bottom = mix(sample(x0, y1), sample(x1, y1), tx);
+    const float edge_value = mix(top, bottom, ty);
+    const float dx = x - clamped_x;
+    const float dy = y - clamped_y;
+    if (dx == 0.0f && dy == 0.0f) {
+        return edge_value;
+    }
+    const float magnitude =
+        std::abs(edge_value) + std::sqrt(dx * dx + dy * dy);
+    return exterior_inside ? -magnitude : magnitude;
 }
 
 inline Color mix(const Color& a, const Color& b, float amount) {

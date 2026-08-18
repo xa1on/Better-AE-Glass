@@ -22,15 +22,15 @@ resource 'PiPL' (16000) {
 #endif
         AE_PiPL_Version { 2, 0 },
         AE_Effect_Spec_Version { PF_PLUG_IN_VERSION, PF_PLUG_IN_SUBVERS },
-        /* PF_VERSION(1, 0, 0, PF_Stage_DEVELOP, 26) */
-        AE_Effect_Version { 524314 },
+        /* PF_VERSION(1, 0, 0, PF_Stage_DEVELOP, 28) */
+        AE_Effect_Version { 524316 },
         AE_Effect_Info_Flags { 0 },
         AE_Effect_Global_OutFlags {
             0x06000440
         },
         AE_Effect_Global_OutFlags_2 {
 #ifdef BETTER_GLASS_ENABLE_GPU
-            0x2A081488
+            0x0A081488
 #else
             0x08081488
 #endif

@@ -274,6 +274,32 @@ __device__ float analyticSceneSdf(const GlassGpuParams& p, float x, float y) {
     return merged_distance;
 }
 
+__device__ float effectiveAlphaAtLocal(
+    const float* alpha_input,
+    int alpha_pitch,
+    int width,
+    int height,
+    bool invert,
+    int x,
+    int y) {
+    // Sparse AE sources such as text may be checked out as tightly cropped
+    // worlds. Source pixels beyond that world are transparent, not repeated
+    // edge pixels. Apply inversion only after supplying that exterior alpha.
+    float raw_alpha = 0.0f;
+    if (x >= 0 && x < width && y >= 0 && y < height) {
+        raw_alpha = clamp01(
+            alpha_input[(y * alpha_pitch + x) * 4 + 3]);
+    }
+    return invert ? (1.0f - raw_alpha) : raw_alpha;
+}
+
+__device__ bool validAlphaSeed(const float2& seed) {
+    // A real crop-edge contour may lie at coordinate -0.5. The invalid field
+    // sentinel is (-1,-1), so merely requiring non-negative coordinates would
+    // discard valid left/top boundaries.
+    return seed.x > -0.75f && seed.y > -0.75f;
+}
+
 __device__ float alphaSceneSdf(
     const float* alpha_input,
     const float* alpha_distance,
@@ -289,16 +315,14 @@ __device__ float alphaSceneSdf(
     }
     const unsigned int coverage_state = *alpha_state & 3u;
     if (coverage_state == 1u) {
-        return roundedSuperellipseSdf(
-            global_x,
-            global_y,
-            static_cast<float>(p.alpha_origin_x) +
-                static_cast<float>(p.alpha_width) * 0.5f,
-            static_cast<float>(p.alpha_origin_y) +
-                static_cast<float>(p.alpha_height) * 0.5f,
-            static_cast<float>(p.alpha_width) * 0.5f,
-            static_cast<float>(p.alpha_height) * 0.5f,
-            0.0f);
+        // The classifier includes the implicit exterior. State 1 is therefore
+        // a truly full-plane matte (an inverted transparent source), not a
+        // tile-local rectangle.
+        return -fmaxf(
+            1.0f,
+            hypotf(
+                static_cast<float>(p.canvas_width),
+                static_cast<float>(p.canvas_height)));
     }
     if (coverage_state != 3u) {
         return analyticSceneSdf(p, global_x, global_y);
@@ -307,39 +331,42 @@ __device__ float alphaSceneSdf(
     const float lx = global_x - static_cast<float>(p.alpha_origin_x);
     const float ly = global_y - static_cast<float>(p.alpha_origin_y);
 
-    const float safe_x = fmaxf(0.0f, fminf(static_cast<float>(p.alpha_width - 1), lx));
-    const float safe_y = fmaxf(0.0f, fminf(static_cast<float>(p.alpha_height - 1), ly));
-    const int x0 = static_cast<int>(floorf(safe_x));
-    const int y0 = static_cast<int>(floorf(safe_y));
-    const int x1 = clampInt(x0 + 1, 0, p.alpha_width - 1);
-    const int y1 = clampInt(y0 + 1, 0, p.alpha_height - 1);
-    const float tx = safe_x - static_cast<float>(x0);
-    const float ty = safe_y - static_cast<float>(y0);
-
-    const float* a_row0 = alpha_input + y0 * p.alpha_pitch * 4;
-    const float* a_row1 = alpha_input + y1 * p.alpha_pitch * 4;
-    const float a00_raw = clamp01(a_row0[x0 * 4 + 3]);
-    const float a10_raw = clamp01(a_row0[x1 * 4 + 3]);
-    const float a01_raw = clamp01(a_row1[x0 * 4 + 3]);
-    const float a11_raw = clamp01(a_row1[x1 * 4 + 3]);
-    const float a00 = p.invert_matte ? (1.0f - a00_raw) : a00_raw;
-    const float a10 = p.invert_matte ? (1.0f - a10_raw) : a10_raw;
-    const float a01 = p.invert_matte ? (1.0f - a01_raw) : a01_raw;
-    const float a11 = p.invert_matte ? (1.0f - a11_raw) : a11_raw;
+    const int alpha_x0 = static_cast<int>(floorf(lx));
+    const int alpha_y0 = static_cast<int>(floorf(ly));
+    const int alpha_x1 = alpha_x0 + 1;
+    const int alpha_y1 = alpha_y0 + 1;
+    const float tx = lx - static_cast<float>(alpha_x0);
+    const float ty = ly - static_cast<float>(alpha_y0);
+    const float a00 = effectiveAlphaAtLocal(
+        alpha_input, p.alpha_pitch, p.alpha_width, p.alpha_height,
+        p.invert_matte != 0, alpha_x0, alpha_y0);
+    const float a10 = effectiveAlphaAtLocal(
+        alpha_input, p.alpha_pitch, p.alpha_width, p.alpha_height,
+        p.invert_matte != 0, alpha_x1, alpha_y0);
+    const float a01 = effectiveAlphaAtLocal(
+        alpha_input, p.alpha_pitch, p.alpha_width, p.alpha_height,
+        p.invert_matte != 0, alpha_x0, alpha_y1);
+    const float a11 = effectiveAlphaAtLocal(
+        alpha_input, p.alpha_pitch, p.alpha_width, p.alpha_height,
+        p.invert_matte != 0, alpha_x1, alpha_y1);
     const float alpha = mixValue(mixValue(a00, a10, tx), mixValue(a01, a11, tx), ty);
-    const bool inside = alpha >= 0.5f;
+    const bool inside = alpha > 0.0f;
 
     float best_dist_sq = FLT_MAX;
     bool found_valid_seed = false;
-    const int sample_xs[4] = {x0, x1, x0, x1};
-    const int sample_ys[4] = {y0, y0, y1, y1};
+    const int field_x0 = clampInt(alpha_x0, 0, p.alpha_width - 1);
+    const int field_y0 = clampInt(alpha_y0, 0, p.alpha_height - 1);
+    const int field_x1 = clampInt(alpha_x1, 0, p.alpha_width - 1);
+    const int field_y1 = clampInt(alpha_y1, 0, p.alpha_height - 1);
+    const int sample_xs[4] = {field_x0, field_x1, field_x0, field_x1};
+    const int sample_ys[4] = {field_y0, field_y0, field_y1, field_y1};
     for (int i = 0; i < 4; ++i) {
-        const float* field =
-            alpha_distance +
-            (sample_ys[i] * p.alpha_field_pitch + sample_xs[i]) * 4;
-        if (field[2] >= 0.5f) {
-            const float dx = lx - field[0];
-            const float dy = ly - field[1];
+        const float2 field =
+            reinterpret_cast<const float2*>(alpha_distance)[
+                sample_ys[i] * p.alpha_field_pitch + sample_xs[i]];
+        if (validAlphaSeed(field)) {
+            const float dx = lx - field.x;
+            const float dy = ly - field.y;
             const float dist_sq = dx * dx + dy * dy;
             if (dist_sq < best_dist_sq) {
                 best_dist_sq = dist_sq;
@@ -352,46 +379,11 @@ __device__ float alphaSceneSdf(
         return analyticSceneSdf(p, global_x, global_y);
     }
 
-    const float distance = sqrtf(best_dist_sq);
+    float distance = sqrtf(best_dist_sq);
+    if (alpha > 0.0f && alpha < 0.999f && distance < 1.0f) {
+        return -0.5f * alpha;
+    }
     return inside ? -distance : distance;
-}
-
-__device__ void effectiveShapeCenter(
-    const unsigned int* alpha_state,
-    const GlassGpuParams& p,
-    float* center_x,
-    float* center_y) {
-    *center_x = p.shape_center_x;
-    *center_y = p.shape_center_y;
-    if (!p.use_alpha_matte || !alpha_state) {
-        return;
-    }
-    const unsigned int coverage_state = *alpha_state & 3u;
-    if (coverage_state == 1u) {
-        *center_x =
-            static_cast<float>(p.alpha_origin_x) +
-            static_cast<float>(p.alpha_width) * 0.5f;
-        *center_y =
-            static_cast<float>(p.alpha_origin_y) +
-            static_cast<float>(p.alpha_height) * 0.5f;
-        return;
-    }
-    if (coverage_state != 3u) {
-        return;
-    }
-    const unsigned int minimum_x = alpha_state[1];
-    const unsigned int minimum_y = alpha_state[2];
-    const unsigned int maximum_x = alpha_state[3];
-    const unsigned int maximum_y = alpha_state[4];
-    if (minimum_x > maximum_x || minimum_y > maximum_y) {
-        return;
-    }
-    *center_x =
-        static_cast<float>(p.alpha_origin_x) +
-        0.5f * static_cast<float>(minimum_x + maximum_x + 1u);
-    *center_y =
-        static_cast<float>(p.alpha_origin_y) +
-        0.5f * static_cast<float>(minimum_y + maximum_y + 1u);
 }
 
 __device__ float liquidGlassIor(float refraction) {
@@ -419,13 +411,16 @@ __device__ float liquidGlassRayScale(float dispersion, float channel_offset) {
 
 __device__ float liquidGlassRimResponse(
     float inside_distance,
-    float range_pixels) {
+    float range_pixels,
+    float hardness = 0.2f,
+    float canvas_height = 1080.0f) {
     const float safe_range = fmaxf(0.5f, range_pixels);
+    const float ref_scale = fmaxf(1.0f, canvas_height) / 1080.0f;
     const float response = clamp01(
         1.0f -
-        fmaxf(0.0f, inside_distance) / 1500.0f *
-            powf(500.0f / safe_range, 2.0f) +
-        0.2f);
+        fmaxf(0.0f, inside_distance) / (1500.0f * ref_scale) *
+            powf((500.0f * ref_scale) / safe_range, 2.0f) +
+        hardness);
     return powf(response, 5.0f);
 }
 
@@ -442,6 +437,42 @@ __device__ float centeredMagnifyCoordinate(
     float magnify) {
     const float scale = 1.0f + fmaxf(0.0f, magnify) * 1.5f;
     return center + (coordinate - center) / scale;
+}
+
+// Gaussian tap pairing only interpolates along one axis. Avoid the generic
+// four-sample bilinear path, which doubles memory traffic for these integer
+// row/column coordinates and greatly increases the risk of a Windows TDR at
+// large frost radii.
+__device__ GColor linearBgraX(
+    const float* pixels,
+    int pitch,
+    int width,
+    int height,
+    float x,
+    int y) {
+    const float safe_x = fmaxf(0.0f, fminf(static_cast<float>(width - 1), x));
+    const int x0 = static_cast<int>(floorf(safe_x));
+    const int x1 = clampInt(x0 + 1, 0, width - 1);
+    return mixColor(
+        loadBgraLocal(pixels, pitch, width, height, x0, y),
+        loadBgraLocal(pixels, pitch, width, height, x1, y),
+        safe_x - static_cast<float>(x0));
+}
+
+__device__ GColor linearBgraY(
+    const float* pixels,
+    int pitch,
+    int width,
+    int height,
+    int x,
+    float y) {
+    const float safe_y = fmaxf(0.0f, fminf(static_cast<float>(height - 1), y));
+    const int y0 = static_cast<int>(floorf(safe_y));
+    const int y1 = clampInt(y0 + 1, 0, height - 1);
+    return mixColor(
+        loadBgraLocal(pixels, pitch, width, height, x, y0),
+        loadBgraLocal(pixels, pitch, width, height, x, y1),
+        safe_y - static_cast<float>(y0));
 }
 
 __global__ void gaussianHorizontalKernel(
@@ -468,12 +499,12 @@ __global__ void gaussianHorizontalKernel(
             const float w2 = p.weights[offset + 1];
             const float w = w1 + w2;
             const float tap_offset = static_cast<float>(offset) + (w2 / (w > 1.0e-8f ? w : 1.0f));
-            const GColor left = bilinearBgra(
-                input, p.input_pitch, p.width, p.height, 0, 0,
-                static_cast<float>(x) - tap_offset, static_cast<float>(y));
-            const GColor right = bilinearBgra(
-                input, p.input_pitch, p.width, p.height, 0, 0,
-                static_cast<float>(x) + tap_offset, static_cast<float>(y));
+            const GColor left = linearBgraX(
+                input, p.input_pitch, p.width, p.height,
+                static_cast<float>(x) - tap_offset, y);
+            const GColor right = linearBgraX(
+                input, p.input_pitch, p.width, p.height,
+                static_cast<float>(x) + tap_offset, y);
             blurred.r += (left.r + right.r) * w;
             blurred.g += (left.g + right.g) * w;
             blurred.b += (left.b + right.b) * w;
@@ -515,12 +546,12 @@ __global__ void gaussianVerticalKernel(
             const float w2 = p.weights[offset + 1];
             const float w = w1 + w2;
             const float tap_offset = static_cast<float>(offset) + (w2 / (w > 1.0e-8f ? w : 1.0f));
-            const GColor top = bilinearBgra(
-                input, p.input_pitch, p.width, p.height, 0, 0,
-                static_cast<float>(x), static_cast<float>(y) - tap_offset);
-            const GColor bottom = bilinearBgra(
-                input, p.input_pitch, p.width, p.height, 0, 0,
-                static_cast<float>(x), static_cast<float>(y) + tap_offset);
+            const GColor top = linearBgraY(
+                input, p.input_pitch, p.width, p.height,
+                x, static_cast<float>(y) - tap_offset);
+            const GColor bottom = linearBgraY(
+                input, p.input_pitch, p.width, p.height,
+                x, static_cast<float>(y) + tap_offset);
             blurred.r += (top.r + bottom.r) * w;
             blurred.g += (top.g + bottom.g) * w;
             blurred.b += (top.b + bottom.b) * w;
@@ -549,17 +580,16 @@ __global__ void seedAlphaDistanceKernel(
         return;
     }
 
-    const float alpha_raw = clamp01(
-        alpha_input[(y * p.alpha_pitch + x) * 4 + 3]);
-    const float alpha = p.invert_matte ? (1.0f - alpha_raw) : alpha_raw;
-    const bool inside = alpha > 0.001f;
+    const float alpha = effectiveAlphaAtLocal(
+        alpha_input,
+        p.alpha_pitch,
+        p.width,
+        p.height,
+        p.invert_matte != 0,
+        x,
+        y);
+    const bool inside = alpha > 0.0f;
     atomicOr(alpha_state, inside ? 1u : 2u);
-    if (alpha > 0.001f) {
-        atomicMin(alpha_state + 1, static_cast<unsigned int>(x));
-        atomicMin(alpha_state + 2, static_cast<unsigned int>(y));
-        atomicMax(alpha_state + 3, static_cast<unsigned int>(x));
-        atomicMax(alpha_state + 4, static_cast<unsigned int>(y));
-    }
 
     bool boundary = false;
     constexpr int dx[4] = {-1, 1, 0, 0};
@@ -567,43 +597,32 @@ __global__ void seedAlphaDistanceKernel(
     for (int direction = 0; direction < 4 && !boundary; ++direction) {
         const int neighbor_x = x + dx[direction];
         const int neighbor_y = y + dy[direction];
-        if (neighbor_x < 0 ||
-            neighbor_x >= p.width ||
-            neighbor_y < 0 ||
-            neighbor_y >= p.height) {
-            continue;
-        }
-        const float neighbor_alpha = clamp01(
-            alpha_input[
-                (neighbor_y * p.alpha_pitch + neighbor_x) * 4 + 3]);
-        boundary = (neighbor_alpha > 0.001f) != inside;
+        const float neighbor_alpha = effectiveAlphaAtLocal(
+            alpha_input,
+            p.alpha_pitch,
+            p.width,
+            p.height,
+            p.invert_matte != 0,
+            neighbor_x,
+            neighbor_y);
+        boundary = (neighbor_alpha > 0.0f) != inside;
     }
 
     float seed_x = static_cast<float>(x);
     float seed_y = static_cast<float>(y);
     if (boundary) {
-        const int left_x = clampInt(x - 1, 0, p.width - 1);
-        const int right_x = clampInt(x + 1, 0, p.width - 1);
-        const int top_y = clampInt(y - 1, 0, p.height - 1);
-        const int bottom_y = clampInt(y + 1, 0, p.height - 1);
-
-        const float a_left_raw =
-            clamp01(alpha_input[(y * p.alpha_pitch + left_x) * 4 + 3]);
-        const float a_right_raw =
-            clamp01(alpha_input[(y * p.alpha_pitch + right_x) * 4 + 3]);
-        const float a_top_raw =
-            clamp01(alpha_input[(top_y * p.alpha_pitch + x) * 4 + 3]);
-        const float a_bottom_raw =
-            clamp01(alpha_input[(bottom_y * p.alpha_pitch + x) * 4 + 3]);
-
-        const float a_left =
-            p.invert_matte ? (1.0f - a_left_raw) : a_left_raw;
-        const float a_right =
-            p.invert_matte ? (1.0f - a_right_raw) : a_right_raw;
-        const float a_top =
-            p.invert_matte ? (1.0f - a_top_raw) : a_top_raw;
-        const float a_bottom =
-            p.invert_matte ? (1.0f - a_bottom_raw) : a_bottom_raw;
+        const float a_left = effectiveAlphaAtLocal(
+            alpha_input, p.alpha_pitch, p.width, p.height,
+            p.invert_matte != 0, x - 1, y);
+        const float a_right = effectiveAlphaAtLocal(
+            alpha_input, p.alpha_pitch, p.width, p.height,
+            p.invert_matte != 0, x + 1, y);
+        const float a_top = effectiveAlphaAtLocal(
+            alpha_input, p.alpha_pitch, p.width, p.height,
+            p.invert_matte != 0, x, y - 1);
+        const float a_bottom = effectiveAlphaAtLocal(
+            alpha_input, p.alpha_pitch, p.width, p.height,
+            p.invert_matte != 0, x, y + 1);
 
         const float grad_x = (a_right - a_left) * 0.5f;
         const float grad_y = (a_bottom - a_top) * 0.5f;
@@ -617,20 +636,17 @@ __global__ void seedAlphaDistanceKernel(
         }
     }
 
-    float* destination = field + (y * p.field_pitch + x) * 4;
-    destination[0] = seed_x;
-    destination[1] = seed_y;
-    destination[2] = boundary ? 1.0f : 0.0f;
-    destination[3] = alpha;
+    reinterpret_cast<float2*>(field)[y * p.field_pitch + x] =
+        boundary ? make_float2(seed_x, seed_y) : make_float2(-1.0f, -1.0f);
 }
 
-__global__ void initializeAlphaStateKernel(unsigned int* alpha_state) {
+__global__ void initializeAlphaStateKernel(
+    unsigned int* alpha_state,
+    int invert_matte) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        alpha_state[0] = 0u;
-        alpha_state[1] = 0x7fffffffu;
-        alpha_state[2] = 0x7fffffffu;
-        alpha_state[3] = 0u;
-        alpha_state[4] = 0u;
+        // AE's implicit source exterior is transparent. Include its effective
+        // classification so a tight opaque crop has a real outer boundary.
+        alpha_state[0] = invert_matte ? 1u : 2u;
     }
 }
 
@@ -659,28 +675,26 @@ __global__ void jumpFloodKernel(
                 sample_y >= p.height) {
                 continue;
             }
-            const float* candidate =
-                input + (sample_y * p.field_pitch + sample_x) * 4;
-            if (candidate[2] < 0.5f) {
+            const float2 candidate =
+                reinterpret_cast<const float2*>(input)[
+                    sample_y * p.field_pitch + sample_x];
+            if (!validAlphaSeed(candidate)) {
                 continue;
             }
-            const float dx = static_cast<float>(x) - candidate[0];
-            const float dy = static_cast<float>(y) - candidate[1];
+            const float dx = static_cast<float>(x) - candidate.x;
+            const float dy = static_cast<float>(y) - candidate.y;
             const float squared_distance = dx * dx + dy * dy;
             if (squared_distance < best_distance) {
                 best_distance = squared_distance;
-                best_x = candidate[0];
-                best_y = candidate[1];
+                best_x = candidate.x;
+                best_y = candidate.y;
                 valid = true;
             }
         }
     }
 
-    float* destination = output + (y * p.field_pitch + x) * 4;
-    destination[0] = best_x;
-    destination[1] = best_y;
-    destination[2] = valid ? 1.0f : 0.0f;
-    destination[3] = 0.0f;
+    reinterpret_cast<float2*>(output)[y * p.field_pitch + x] =
+        valid ? make_float2(best_x, best_y) : make_float2(-1.0f, -1.0f);
 }
 
 __global__ void glassKernel(
@@ -721,13 +735,8 @@ __global__ void glassKernel(
     }
     const float fx = static_cast<float>(x);
     const float fy = static_cast<float>(y);
-    float shape_center_x = p.shape_center_x;
-    float shape_center_y = p.shape_center_y;
-    effectiveShapeCenter(
-        alpha_state,
-        p,
-        &shape_center_x,
-        &shape_center_y);
+    const float shape_center_x = p.shape_center_x;
+    const float shape_center_y = p.shape_center_y;
     const float dx = fx - shape_center_x;
     const float dy = fy - shape_center_y;
     const float signed_distance = alphaSceneSdf(
@@ -739,7 +748,8 @@ __global__ void glassKernel(
         fy);
     const float inside_distance = fmaxf(0.0f, -signed_distance);
 
-    const float normal_step = 1.5f *
+    const float res_scale = fmaxf(0.001f, static_cast<float>(p.canvas_height) / 1080.0f);
+    const float normal_step = 1.5f * res_scale *
         fmaxf(0.2f, (p.edge_smoothing > 0.001f ? p.edge_smoothing : 1.0f));
     const float left_top = alphaSceneSdf(
         alpha_input, alpha_distance, alpha_state, p,
@@ -778,7 +788,7 @@ __global__ void glassKernel(
     const float normal_response =
         liquidGlassNormalResponse(
             normal_length,
-            static_cast<float>(p.canvas_height));
+            1080.0f);
     if (normal_length > 0.00001f) {
         nx /= normal_length;
         ny /= normal_length;
@@ -790,7 +800,7 @@ __global__ void glassKernel(
     }
 
     const float effect_scale = fmaxf(0.05f, p.effect_scale);
-    const float thickness = fmaxf(1.0f, p.depth * 50.0f * effect_scale);
+    const float thickness = fmaxf(0.01f, p.depth * 50.0f * effect_scale * res_scale);
     const float edge_factor =
         p.depth > 0.0001f
             ? liquidGlassEdgeFactor(
@@ -858,9 +868,15 @@ __global__ void glassKernel(
     const GColor refracted_glass = glass;
 
     const float rim_range =
-        p.fresnel_range > 0.001f ? p.fresnel_range : fmaxf(0.5f, 30.0f * p.rim_scale * effect_scale);
+        p.fresnel_range > 0.001f ? (p.fresnel_range * res_scale) : fmaxf(0.5f, 30.0f * res_scale * p.rim_scale * effect_scale);
     const float rim_response =
-        liquidGlassRimResponse(inside_distance, rim_range);
+        liquidGlassRimResponse(inside_distance, rim_range, p.fresnel_hardness, static_cast<float>(p.canvas_height));
+    const float glare_range =
+        p.glare_range > 0.001f
+            ? p.glare_range * res_scale
+            : rim_range;
+    const float glare_response =
+        liquidGlassRimResponse(inside_distance, glare_range, p.fresnel_hardness, static_cast<float>(p.canvas_height));
     if (edge_factor > 0.0f) {
         const GColor neutral_reflection{1.0f, 1.0f, 1.0f, glass.a};
         glass = mixColor(
@@ -894,9 +910,9 @@ __global__ void glassKernel(
 
         GColor glare_lch = srgbToLch(refracted_glass);
         glare_lch.r +=
-            150.0f * glare_angle_factor * rim_response;
+            150.0f * glare_angle_factor * glare_response;
         glare_lch.g +=
-            30.0f * glare_angle_factor * rim_response;
+            30.0f * glare_angle_factor * glare_response;
         glare_lch.r = fmaxf(0.0f, fminf(120.0f, glare_lch.r));
         const GColor glare_color = lchToSrgb(glare_lch);
         glass = mixColor(
@@ -904,7 +920,7 @@ __global__ void glassKernel(
             glare_color,
             clamp01(
                 glare_angle_factor *
-                rim_response *
+                glare_response *
                 normal_response));
     }
 
@@ -917,8 +933,9 @@ __global__ void glassKernel(
         p.backdrop_origin_y,
         x,
         y);
-    const float antialias_width =
-        fmaxf(0.75f, 0.001f * static_cast<float>(p.canvas_height));
+    const float antialias_width = fmaxf(
+        0.75f * res_scale,
+        0.001f * static_cast<float>(p.canvas_height));
     glass = mixColor(
         glass,
         clear_backdrop,
@@ -940,6 +957,22 @@ extern "C" cudaError_t LaunchBetterAEGlassGaussianCuda(
     const GlassGpuBlurParams& horizontal_params,
     const GlassGpuBlurParams& vertical_params,
     cudaStream_t stream) {
+    if (!input ||
+        !intermediate ||
+        !output ||
+        horizontal_params.width <= 0 ||
+        horizontal_params.height <= 0 ||
+        horizontal_params.input_pitch < horizontal_params.width ||
+        horizontal_params.output_pitch < horizontal_params.width ||
+        horizontal_params.radius < 0 ||
+        horizontal_params.radius > kGlassGpuMaxBlurRadius ||
+        vertical_params.width != horizontal_params.width ||
+        vertical_params.height != horizontal_params.height ||
+        vertical_params.input_pitch < vertical_params.width ||
+        vertical_params.output_pitch < vertical_params.width ||
+        vertical_params.radius != horizontal_params.radius) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(16, 16);
     const dim3 grid(
         (horizontal_params.width + block.x - 1) / block.x,
@@ -968,6 +1001,28 @@ extern "C" cudaError_t LaunchBetterAEGlassCuda(
     float* output,
     const GlassGpuParams& params,
     cudaStream_t stream) {
+    if (!sharp_backdrop ||
+        !material_backdrop ||
+        !output ||
+        params.backdrop_width <= 0 ||
+        params.backdrop_height <= 0 ||
+        params.backdrop_pitch < params.backdrop_width ||
+        params.material_pitch < params.backdrop_width ||
+        params.output_width <= 0 ||
+        params.output_height <= 0 ||
+        params.output_pitch < params.output_width ||
+        params.shape_count < 0 ||
+        params.shape_count > kGlassGpuMaxShapes ||
+        (params.use_alpha_matte &&
+         (!alpha_input ||
+          !alpha_distance ||
+          !alpha_state ||
+          params.alpha_width <= 0 ||
+          params.alpha_height <= 0 ||
+          params.alpha_pitch < params.alpha_width ||
+          params.alpha_field_pitch < params.alpha_width))) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(16, 16);
     const dim3 grid(
         (params.output_width + block.x - 1) / block.x,
@@ -995,11 +1050,15 @@ extern "C" cudaError_t LaunchBetterAEGlassAlphaDistanceCuda(
         !field_b ||
         !alpha_state ||
         params.width <= 0 ||
-        params.height <= 0) {
+        params.height <= 0 ||
+        params.alpha_pitch < params.width ||
+        params.field_pitch < params.width) {
         return cudaErrorInvalidValue;
     }
 
-    initializeAlphaStateKernel<<<1, 1, 0, stream>>>(alpha_state);
+    initializeAlphaStateKernel<<<1, 1, 0, stream>>>(
+        alpha_state,
+        params.invert_matte);
     cudaError_t error = cudaPeekAtLastError();
     if (error != cudaSuccess) {
         return error;
@@ -1048,12 +1107,10 @@ extern "C" cudaError_t LaunchBetterAEGlassAlphaDistanceCuda(
     if (source != field_a) {
         error = cudaMemcpy2DAsync(
             field_a,
-            static_cast<std::size_t>(params.field_pitch) * 4u *
-                sizeof(float),
+            static_cast<std::size_t>(params.field_pitch) * sizeof(float2),
             source,
-            static_cast<std::size_t>(params.field_pitch) * 4u *
-                sizeof(float),
-            static_cast<std::size_t>(params.width) * 4u * sizeof(float),
+            static_cast<std::size_t>(params.field_pitch) * sizeof(float2),
+            static_cast<std::size_t>(params.width) * sizeof(float2),
             static_cast<std::size_t>(params.height),
             cudaMemcpyDeviceToDevice,
             stream);
