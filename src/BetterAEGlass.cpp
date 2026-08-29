@@ -199,6 +199,10 @@ AlphaGeometryKind buildAlphaDistanceField(
     PF_EffectWorld* source_world,
     bool invert,
     SignedDistanceFieldView* field) {
+    if (!source_world || !source_world->data || source_world->width <= 0 ||
+        source_world->height <= 0 || !field) {
+        return AlphaGeometryKind::Empty;
+    }
     const A_long width = source_world->width;
     const A_long height = source_world->height;
     const std::size_t pixel_count =
@@ -2212,7 +2216,7 @@ PF_Err preRender(
     PF_CheckoutResult matte_result;
     AEFX_CLR_STRUCT(matte_result);
     if (!err && render_params->use_alpha_matte) {
-        ERR(extra->cb->checkout_layer(
+        const PF_Err matte_err = extra->cb->checkout_layer(
             in_data->effect_ref,
             GLASS_MATTE_SOURCE,
             kMatteCheckoutId,
@@ -2220,7 +2224,10 @@ PF_Err preRender(
             in_data->current_time,
             in_data->time_step,
             in_data->time_scale,
-            &matte_result));
+            &matte_result);
+        if (matte_err != PF_Err_NONE) {
+            render_params->use_alpha_matte = false;
+        }
     }
 
     render_params->backdrop_rect = backdrop_result.max_result_rect;
@@ -2276,6 +2283,13 @@ PF_Err renderTyped(
     PF_EffectWorld* matte_world,
     PF_EffectWorld* output_world,
     const GlassRenderParams& params) {
+    if (!backdrop_world || !backdrop_world->data || !output_world ||
+        !output_world->data) {
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
+    if (output_world->width <= 0 || output_world->height <= 0) {
+        return PF_Err_NONE;
+    }
     try {
         const WorldView<PixelT> backdrop(
             backdrop_world,
@@ -2289,7 +2303,10 @@ PF_Err renderTyped(
         GlassRenderParams effective_params = params;
         SignedDistanceFieldView alpha_field;
         AlphaGeometryKind alpha_geometry = AlphaGeometryKind::Empty;
-        if (params.use_alpha_matte) {
+        const bool has_matte_pixels =
+            (matte_world != nullptr && matte_world->data != nullptr &&
+             matte_world->width > 0 && matte_world->height > 0);
+        if (params.use_alpha_matte && has_matte_pixels) {
             alpha_geometry =
                 buildAlphaDistanceField(
                     matte,
@@ -2298,7 +2315,8 @@ PF_Err renderTyped(
                     &alpha_field);
         }
         if (params.use_alpha_matte &&
-            alpha_geometry == AlphaGeometryKind::Empty) {
+            alpha_geometry == AlphaGeometryKind::Empty &&
+            effective_params.shape_count == 0) {
             for (A_long local_y = 0;
                  local_y < output_world->height;
                  ++local_y) {
@@ -2573,40 +2591,48 @@ PF_Err smartRender(
         ERR(extra->cb->checkout_output(in_data->effect_ref, &output_world));
     }
 
+    if (!err && (!output_world || !backdrop_world)) {
+        err = PF_Err_BAD_CALLBACK_PARAM;
+    }
+
     if (!err) {
-        AEFX_SuiteScoper<PF_WorldSuite2> world_suite(
-            in_data,
-            kPFWorldSuite,
-            kPFWorldSuiteVersion2,
-            out_data);
-        PF_PixelFormat pixel_format = PF_PixelFormat_INVALID;
-        ERR(world_suite->PF_GetPixelFormat(output_world, &pixel_format));
-        if (!err) {
-            switch (pixel_format) {
-                case PF_PixelFormat_ARGB32:
-                    ERR(renderTyped<PF_Pixel8>(
-                        backdrop_world,
-                        matte_world,
-                        output_world,
-                        *render_params));
-                    break;
-                case PF_PixelFormat_ARGB64:
-                    ERR(renderTyped<PF_Pixel16>(
-                        backdrop_world,
-                        matte_world,
-                        output_world,
-                        *render_params));
-                    break;
-                case PF_PixelFormat_ARGB128:
-                    ERR(renderTyped<PF_PixelFloat>(
-                        backdrop_world,
-                        matte_world,
-                        output_world,
-                        *render_params));
-                    break;
-                default:
-                    err = PF_Err_BAD_CALLBACK_PARAM;
-                    break;
+        if (output_world->width <= 0 || output_world->height <= 0) {
+            // Empty output rectangle
+        } else {
+            AEFX_SuiteScoper<PF_WorldSuite2> world_suite(
+                in_data,
+                kPFWorldSuite,
+                kPFWorldSuiteVersion2,
+                out_data);
+            PF_PixelFormat pixel_format = PF_PixelFormat_INVALID;
+            ERR(world_suite->PF_GetPixelFormat(output_world, &pixel_format));
+            if (!err) {
+                switch (pixel_format) {
+                    case PF_PixelFormat_ARGB32:
+                        ERR(renderTyped<PF_Pixel8>(
+                            backdrop_world,
+                            matte_world,
+                            output_world,
+                            *render_params));
+                        break;
+                    case PF_PixelFormat_ARGB64:
+                        ERR(renderTyped<PF_Pixel16>(
+                            backdrop_world,
+                            matte_world,
+                            output_world,
+                            *render_params));
+                        break;
+                    case PF_PixelFormat_ARGB128:
+                        ERR(renderTyped<PF_PixelFloat>(
+                            backdrop_world,
+                            matte_world,
+                            output_world,
+                            *render_params));
+                        break;
+                    default:
+                        err = PF_Err_BAD_CALLBACK_PARAM;
+                        break;
+                }
             }
         }
     }

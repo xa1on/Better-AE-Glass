@@ -366,12 +366,19 @@ int main() {
                2.0f,
                3.0f) > 0.0f);
     assert(better_glass::sampleExtendedSignedDistance(
-               cropped_sdf,
-               cropped_field_width,
-               cropped_field_height,
+               std::vector<float>{},
+               0,
+               0,
+               false,
+               0.0f,
+               0.0f) > 0.0f);
+    assert(better_glass::sampleExtendedSignedDistance(
+               std::vector<float>{},
+               0,
+               0,
                true,
-               2.0f,
-               12.0f) < 0.0f);
+               0.0f,
+               0.0f) < 0.0f);
 
     return 0;
 }

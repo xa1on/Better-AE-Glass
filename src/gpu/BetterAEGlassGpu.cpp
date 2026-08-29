@@ -193,12 +193,18 @@ PF_Err GlassSmartRenderGPU(
         ERR(extra->cb->checkout_output(in_data->effect_ref, &output_world));
     }
 
+    const bool has_matte_gpu =
+        render_params->use_alpha_matte && validGpuWorld(matte_world);
+    if (!validGpuWorld(backdrop_world) || !validGpuWorld(output_world)) {
+        err = PF_Err_UNRECOGNIZED_PARAM_TYPE;
+    }
+
     PF_PixelFormat backdrop_format = PF_PixelFormat_INVALID;
     PF_PixelFormat matte_format = PF_PixelFormat_INVALID;
     PF_PixelFormat output_format = PF_PixelFormat_INVALID;
     if (!err) {
         ERR(world_suite->PF_GetPixelFormat(backdrop_world, &backdrop_format));
-        if (render_params->use_alpha_matte) {
+        if (has_matte_gpu) {
             ERR(world_suite->PF_GetPixelFormat(matte_world, &matte_format));
         }
         ERR(world_suite->PF_GetPixelFormat(output_world, &output_format));
@@ -206,15 +212,8 @@ PF_Err GlassSmartRenderGPU(
     if (!err &&
         (backdrop_format != PF_PixelFormat_GPU_BGRA128 ||
          output_format != PF_PixelFormat_GPU_BGRA128 ||
-         (render_params->use_alpha_matte &&
-          matte_format != PF_PixelFormat_GPU_BGRA128))) {
+         (has_matte_gpu && matte_format != PF_PixelFormat_GPU_BGRA128))) {
         err = PF_Err_UNRECOGNIZED_PARAM_TYPE;
-    }
-    if (!err &&
-        (!validGpuWorld(backdrop_world) ||
-         !validGpuWorld(output_world) ||
-         (render_params->use_alpha_matte && !validGpuWorld(matte_world)))) {
-        err = PF_Err_BAD_CALLBACK_PARAM;
     }
 
     void* backdrop_memory = nullptr;
@@ -223,7 +222,7 @@ PF_Err GlassSmartRenderGPU(
     if (!err) {
         ERR(gpu_suite->GetGPUWorldData(
             in_data->effect_ref, backdrop_world, &backdrop_memory));
-        if (render_params->use_alpha_matte) {
+        if (has_matte_gpu) {
             ERR(gpu_suite->GetGPUWorldData(
                 in_data->effect_ref, matte_world, &matte_memory));
         }
@@ -232,8 +231,8 @@ PF_Err GlassSmartRenderGPU(
     }
     if (!err &&
         (!backdrop_memory || !output_memory ||
-         (render_params->use_alpha_matte && !matte_memory))) {
-        err = PF_Err_BAD_CALLBACK_PARAM;
+         (has_matte_gpu && !matte_memory))) {
+        err = PF_Err_UNRECOGNIZED_PARAM_TYPE;
     }
 
     const float resolution_scale = std::max(
@@ -273,7 +272,7 @@ PF_Err GlassSmartRenderGPU(
         }
     };
 
-    if (!err && render_params->use_alpha_matte) {
+    if (!err && has_matte_gpu) {
         std::size_t distance_bytes = 0;
         if (!checkedBufferBytes(
                 matte_world->width,
@@ -288,7 +287,7 @@ PF_Err GlassSmartRenderGPU(
         }
     }
 
-    if (!err && render_params->use_alpha_matte) {
+    if (!err && has_matte_gpu) {
         GlassGpuDistanceParams distance_params{};
         distance_params.width = matte_world->width;
         distance_params.height = matte_world->height;
@@ -378,7 +377,7 @@ PF_Err GlassSmartRenderGPU(
         gpu_params.tint_b = render_params->tint_b;
         gpu_params.tint_intensity = render_params->tint_intensity;
         gpu_params.saturation = render_params->saturation;
-        gpu_params.use_alpha_matte = render_params->use_alpha_matte ? 1 : 0;
+        gpu_params.use_alpha_matte = has_matte_gpu ? 1 : 0;
         gpu_params.invert_matte = render_params->invert_matte ? 1 : 0;
         gpu_params.canvas_width = render_params->canvas_width;
         gpu_params.canvas_height = render_params->canvas_height;
@@ -390,7 +389,7 @@ PF_Err GlassSmartRenderGPU(
         gpu_params.backdrop_origin_x = backdrop_world->origin_x;
         gpu_params.backdrop_origin_y = backdrop_world->origin_y;
         gpu_params.material_pitch = material_pitch;
-        if (render_params->use_alpha_matte) {
+        if (has_matte_gpu) {
             gpu_params.alpha_width = matte_world->width;
             gpu_params.alpha_height = matte_world->height;
             gpu_params.alpha_pitch = matte_world->rowbytes / kGpuBytesPerPixel;
